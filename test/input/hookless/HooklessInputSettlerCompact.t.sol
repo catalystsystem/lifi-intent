@@ -20,6 +20,17 @@ import { HooklessCompactOracle } from "../../mocks/HooklessCompactOracle.sol";
 import { HooklessCompactReentrantAllocator } from "../../mocks/HooklessCompactReentrantAllocator.sol";
 import { HooklessInputSettlerCompactTestBase } from "./HooklessInputSettlerCompact.base.t.sol";
 
+/// @dev `finalise` without a call. It shares its name with the overload that takes one, so it needs an interface that
+/// declares only it to be named.
+interface IFinalise {
+    function finalise(
+        StandardOrder calldata order,
+        bytes calldata signatures,
+        InputSettlerBase.SolveParams[] calldata solveParams,
+        bytes32 destination
+    ) external;
+}
+
 contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase {
     function test_constructor() external view {
         assertEq(address(hookless.COMPACT()), address(theCompact));
@@ -112,12 +123,12 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = _signatures(order);
         InputSettlerBase.SolveParams[] memory solveParams = _solveParams(NOW + 1);
         vm.expectRevert(HooklessCompactOracle.NotProven.selector);
-        hookless.finalise(order, signatures, solveParams, recipientId, hex"");
+        hookless.finalise(order, signatures, solveParams, recipientId);
 
         solveParams = _solveParams(NOW);
         solveParams[0].solver = buyerId;
         vm.expectRevert(HooklessCompactOracle.NotProven.selector);
-        hookless.finalise(order, signatures, solveParams, recipientId, hex"");
+        hookless.finalise(order, signatures, solveParams, recipientId);
 
         _finalise(order, recipientId);
         assertEq(token.balanceOf(recipient), AMOUNT);
@@ -135,7 +146,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
                 HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, recipientId, destination
             )
         );
-        hookless.finalise(order, signatures, _solveParams(NOW), destination, hex"");
+        hookless.finalise(order, signatures, _solveParams(NOW), destination);
     }
 
     /// @dev Without a purchase a lock tag cannot be added to the payout recipient: it is always paid the token.
@@ -150,9 +161,20 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
                 _withLockTag(alwaysOkAllocatorLockTag, recipient)
             )
         );
-        hookless.finalise(
-            order, signatures, _solveParams(NOW), _withLockTag(alwaysOkAllocatorLockTag, recipient), hex""
-        );
+        hookless.finalise(order, signatures, _solveParams(NOW), _withLockTag(alwaysOkAllocatorLockTag, recipient));
+    }
+
+    /// @dev The overload with the standard settler's signature finalises like the one without a call.
+    function test_finalise_with_empty_call() external {
+        StandardOrder memory order = _order(false);
+        bytes memory signatures = _signatures(order);
+
+        vm.expectEmit(address(hookless));
+        emit Finalised(hookless.orderIdentifier(order), recipientId, recipientId);
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
+
+        assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
     function test_finalise_revert_call(
@@ -164,6 +186,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
 
         vm.expectRevert(HooklessInputSettlerCompact.CallNotSupported.selector);
         hookless.finalise(order, signatures, _solveParams(NOW), recipientId, call);
+        assertEq(token.balanceOf(recipient), 0);
     }
 
     function test_finalise_revert_filled_too_late(
@@ -174,10 +197,10 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = _signatures(order);
 
         vm.expectRevert(abi.encodeWithSelector(InputSettlerBase.FilledTooLate.selector, FILL_DEADLINE, filledAt));
-        hookless.finalise(order, signatures, _solveParams(filledAt), recipientId, hex"");
+        hookless.finalise(order, signatures, _solveParams(filledAt), recipientId);
 
         // A fill at the deadline is in time.
-        hookless.finalise(order, signatures, _solveParams(FILL_DEADLINE), recipientId, hex"");
+        hookless.finalise(order, signatures, _solveParams(FILL_DEADLINE), recipientId);
     }
 
     function test_finalise_revert_solve_params_length() external {
@@ -185,10 +208,10 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = _signatures(order);
 
         vm.expectRevert(InputSettlerBase.InvalidTimestampLength.selector);
-        hookless.finalise(order, signatures, new InputSettlerBase.SolveParams[](0), recipientId, hex"");
+        hookless.finalise(order, signatures, new InputSettlerBase.SolveParams[](0), recipientId);
 
         vm.expectRevert(InputSettlerBase.InvalidTimestampLength.selector);
-        hookless.finalise(order, signatures, new InputSettlerBase.SolveParams[](2), recipientId, hex"");
+        hookless.finalise(order, signatures, new InputSettlerBase.SolveParams[](2), recipientId);
     }
 
     function test_finalise_revert_twice() external {
@@ -216,7 +239,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = abi.encode(_sign(order, strangerKey, address(hookless)), hex"");
 
         vm.expectRevert(abi.encodeWithSignature("InvalidSignature()"));
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
     }
 
     /// @dev A compact signed for the standard settler cannot be claimed through the hookless settler.
@@ -225,7 +248,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = abi.encode(_sign(order, solverPrivateKey, inputSettlerCompact), hex"");
 
         vm.expectRevert(abi.encodeWithSignature("InvalidSignature()"));
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
     }
 
     function test_finalise_revert_lock_underfunded() external {
@@ -246,9 +269,9 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory allocatorData = abi.encodePacked(r, s, v);
 
         vm.expectRevert("Invalid Sig");
-        hookless.finalise(order, abi.encode(sponsorSignature, hex""), _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, abi.encode(sponsorSignature, hex""), _solveParams(NOW), recipientId);
 
-        hookless.finalise(order, abi.encode(sponsorSignature, allocatorData), _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, abi.encode(sponsorSignature, allocatorData), _solveParams(NOW), recipientId);
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
@@ -260,12 +283,12 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
 
         vm.warp(EXPIRES);
         vm.expectRevert(abi.encodeWithSignature("Expired(uint256)", EXPIRES));
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
         assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), AMOUNT);
 
         vm.revertToState(beforeExpiry);
         vm.warp(EXPIRES - 1);
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
@@ -276,7 +299,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory err
     ) internal {
         vm.expectRevert(err);
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId);
 
         vm.expectRevert(err);
         hookless.purchaseOrder(order, hex"", buyerId, 0);
@@ -623,7 +646,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         assertEq(token.balanceOf(recipient), PAID);
 
         vm.prank(caller);
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), buyerId, hex"");
+        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), buyerId);
         assertEq(token.balanceOf(buyer), 2 * AMOUNT - PAID);
         assertFalse(theCompact.isRegistered(solver, claimHash, BATCH_COMPACT_MANDATE_TYPEHASH));
     }
@@ -648,7 +671,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         assertEq(token.balanceOf(recipient), PAID);
 
         vm.prank(caller);
-        hookless.finalise(order, abi.encode(signature, hex""), _solveParams(NOW), buyerId, hex"");
+        hookless.finalise(order, abi.encode(signature, hex""), _solveParams(NOW), buyerId);
         assertEq(token.balanceOf(buyer), 2 * AMOUNT - PAID);
     }
 
@@ -666,7 +689,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         hookless.purchaseOrder(order, hex"", buyerId, 0);
 
         vm.prank(caller);
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId, hex"");
+        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId);
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
@@ -754,7 +777,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         StandardOrder memory order = _reentrantOrder(reentrant);
         reentrant.setCall(
             address(hookless),
-            abi.encodeCall(hookless.finalise, (order, _signatures(order), _solveParams(NOW), recipientId, hex""))
+            abi.encodeCall(IFinalise.finalise, (order, _signatures(order), _solveParams(NOW), recipientId))
         );
 
         _finalise(order, recipientId);
@@ -781,7 +804,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         StandardOrder memory order = _hookOrder(hookToken);
         hookToken.setHook(
             address(hookless),
-            abi.encodeCall(hookless.finalise, (order, _signatures(order), _solveParams(NOW), buyerId, hex""))
+            abi.encodeCall(IFinalise.finalise, (order, _signatures(order), _solveParams(NOW), buyerId))
         );
 
         bytes memory sponsorSignature = _sign(order);
@@ -801,7 +824,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         StandardOrder memory order = _hookOrder(hookToken);
         hookToken.setHook(
             address(hookless),
-            abi.encodeCall(hookless.finalise, (order, _signatures(order), _solveParams(NOW), recipientId, hex""))
+            abi.encodeCall(IFinalise.finalise, (order, _signatures(order), _solveParams(NOW), recipientId))
         );
 
         bytes memory sponsorSignature = _sign(order);

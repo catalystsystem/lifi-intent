@@ -169,7 +169,7 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
         bytes32 destination
     ) internal {
         vm.prank(caller);
-        hookless.finalise(order, _signatures(order), _solveParams(NOW), destination, hex"");
+        hookless.finalise(order, _signatures(order), _solveParams(NOW), destination);
     }
 
     function _purchase(

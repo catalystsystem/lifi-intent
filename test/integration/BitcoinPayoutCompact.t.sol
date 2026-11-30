@@ -91,7 +91,7 @@ contract BitcoinPayoutCompactTest is InputSettlerCompactTestBase, BitcoinPayoutS
         solveParams[0] = InputSettlerBase.SolveParams({ timestamp: timestamp, solver: solverId });
         bytes memory signatures = abi.encode(_sign(order), hex"");
         vm.prank(relayer);
-        hookless.finalise(order, signatures, solveParams, destination, hex"");
+        hookless.finalise(order, signatures, solveParams, destination);
     }
 
     function _purchase(

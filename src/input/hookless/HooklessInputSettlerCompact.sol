@@ -30,17 +30,44 @@ import { InputSettlerBase } from "../InputSettlerBase.sol";
 import { UnsignedPurchase } from "./UnsignedPurchase.sol";
 
 /**
- * @title Hookless Input Settler supporting `The Compact` and Bitcoin payout orders
- * @notice Settles orders that sell the tokens of a resource lock for a Bitcoin payment made by a user who has no key on
- * this chain. The sponsor of the lock is the solver. The order's single output carries a payout context that fixes the
- * address the lock is released to. Once the payment has been proven anyone can finalise the order: the lock is claimed
- * to the order's owner, which is its purchaser if it was purchased and its payout recipient otherwise.
- * @dev There are no callbacks, no signed finalisation, no governance fee and no refund: an order that is not finalised
- * before it expires leaves the lock with the sponsor.
+ * @title Hookless Input Settler supporting `The Compact`
+ * @notice Claims the single resource lock of an order once the order's output is proven filled. The order names who
+ * is paid, so settling it needs no action from whoever filled the output. This is the difference to
+ * InputSettlerCompact, where the solver of the fill decides where the input goes:
+ * - Anyone can finalise a proven order. The lock is claimed to the order's owner: the payout recipient named in the
+ * output's context, or the purchaser if the order was purchased.
+ * - Anyone can purchase an order that allows it, at any time before it expires and at one price for everyone: the
+ * input less the contract's purchase fee, paid to the payout recipient. The purchaser becomes the order's owner.
  *
- * An owner without a lock tag is paid the underlying token. The Compact does not revert if that withdrawal fails, be
- * it because the token refuses the owner or because the caller supplied too little gas: it transfers the resource lock
- * to the owner instead. Only the owner can finalise an order that way, for anyone else the finalisation reverts.
+ * It fits orders whose output is filled by a party that cannot, or should not have to, sign or send a transaction on
+ * this chain. `order.user` is the sponsor of the lock. An order that is not finalised before it expires leaves the
+ * lock with the sponsor, so there is nothing to refund.
+ * @dev Accepts only orders with exactly one ERC-20 input and one output carrying a valid payout context, see
+ * PayoutContextLib. The settler uses the payout recipient and the purchase flag of that context. Its other fields
+ * belong to the output's oracle and are only checked for form. There is no signed finalisation and no governance fee.
+ *
+ * Hookless: the settler calls only The Compact, the input oracle and, for a purchase, the input token and the
+ * sponsor's signature check. It never calls the owner or the solver, an order's output cannot carry callback data,
+ * and a finalisation carries no call.
+ *
+ * Before relying on it, note that:
+ * - The owner is paid in a transaction and at a time it does not choose. Do not rely on a call to the owner to
+ * account for the payment. `finalise` with a `call` argument exists only for callers of the standard settler
+ * interface and reverts unless `call` is empty.
+ * - Do not rely on The Compact's withdrawal fallback. An owner without a lock tag is paid the underlying token. The
+ * Compact does not revert if that withdrawal fails, be it because the token refuses the owner or because the caller
+ * supplied too little gas: it transfers the resource lock to the owner instead. Only the owner can finalise an order
+ * that way, for anyone else the finalisation reverts. An owner that cannot receive the token therefore has to
+ * finalise the order itself.
+ * - A proven order has to be finalised before `order.expires`. The Compact rejects the claim afterwards and the lock
+ * stays with the sponsor.
+ * - The solver attested for the fill has no claim on the input. Only the owner is paid.
+ * - A purchase costs the same before and after the output is proven. Once it is proven the purchaser carries only
+ * the risk that the claim cannot be made, so expect a purchasable order to pay its payout recipient the input less
+ * the purchase fee rather than the full input. The fee is set by the contract's owner within MAX_PURCHASE_FEE, see
+ * UnsignedPurchase.
+ * - A purchaser of an order that is not finalised is not repaid. A purchase checks the sponsor's authorisation of
+ * the claim and nothing else about whether the claim can be made, see `::purchaseOrder`.
  *
  * The owner of the contract can only schedule the purchase fee, see UnsignedPurchase.
  */
@@ -50,9 +77,9 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
 
     /// @dev The order has already been claimed.
     error AlreadyClaimed();
-    /// @dev Finalisation cannot make a call.
+    /// @dev `finalise` was given a call. The settler makes no calls on finalisation.
     error CallNotSupported();
-    /// @dev Nothing can be called on Bitcoin: the output cannot carry callback data.
+    /// @dev The output carries callback data. Orders of this settler have no callbacks.
     error CallbackNotSupported();
     /// @dev The inputs can only be sent to the owner of the order.
     error DestinationNotOrderOwner(bytes32 orderOwner, bytes32 destination);
@@ -108,8 +135,8 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
     }
 
     /**
-     * @notice Validates that an order is a payout order this settler can claim: one ERC-20 input, one output with a
-     * canonical payout context and a sponsor that is not the settler.
+     * @notice Validates that an order is one this settler can claim: one ERC-20 input, one output with a canonical
+     * payout context and a sponsor that is not the settler.
      * @param order The Standard Order.
      * @return payoutRecipient Identifier of the address the order's input is released to unless it is purchased.
      * @return purchasable Whether the order may be purchased.
@@ -141,6 +168,26 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
      * @param solveParams Solve parameters for when the output was filled.
      * @param destination Has to be the owner of the order: its purchaser, or its payout recipient if it was not
      * purchased.
+     */
+    function finalise(
+        StandardOrder calldata order,
+        bytes calldata signatures,
+        SolveParams[] calldata solveParams,
+        bytes32 destination
+    ) external {
+        _finalise(order, signatures, solveParams, destination);
+    }
+
+    /**
+     * @notice Finalises a proven order through the signature of the standard settler's `finalise`. Anyone can call
+     * this function.
+     * @dev Makes no call: it is the function above for callers that pass a `call` argument.
+     * @param order StandardOrder signed in conjunction with a Compact to form an order.
+     * @param signatures A signature for the sponsor and the allocator. abi.encode(bytes(sponsorSignature),
+     * bytes(allocatorData))
+     * @param solveParams Solve parameters for when the output was filled.
+     * @param destination Has to be the owner of the order: its purchaser, or its payout recipient if it was not
+     * purchased.
      * @param call Has to be empty.
      */
     function finalise(
@@ -151,6 +198,15 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
         bytes calldata call
     ) external {
         if (call.length != 0) revert CallNotSupported();
+        _finalise(order, signatures, solveParams, destination);
+    }
+
+    function _finalise(
+        StandardOrder calldata order,
+        bytes calldata signatures,
+        SolveParams[] calldata solveParams,
+        bytes32 destination
+    ) internal {
         _validateInputChain(order.originChainId);
         (bytes32 payoutRecipient,) = _validateOrder(order);
 
@@ -244,7 +300,10 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
     /**
      * @notice Buys an order: the caller pays the payout recipient the order's input less the purchase fee, and the
      * order's resource lock is claimed to the purchaser once the order is finalised. Anyone can call this function.
-     * @dev Only the sponsor's authorisation of the claim is checked. Whether the claim can be made is not: the lock
+     * @dev The price is the same for every caller and at any time before the order expires, whether or not its
+     * output has been filled or proven.
+     *
+     * Only the sponsor's authorisation of the claim is checked. Whether the claim can be made is not: the lock
      * can be underfunded or withdrawn, the allocator can refuse the claim, the nonce can be consumed and a sponsor
      * that is a contract can answer The Compact differently. A purchaser that buys an order that is not finalised
      * before it expires has no claim on anyone.

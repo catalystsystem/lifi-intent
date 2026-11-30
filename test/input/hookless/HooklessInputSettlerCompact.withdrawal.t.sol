@@ -57,7 +57,7 @@ contract HooklessInputSettlerCompactWithdrawalTest is HooklessInputSettlerCompac
     ) internal {
         bytes memory signatures = _signatures(order);
         vm.prank(account);
-        hookless.finalise(order, signatures, _solveParams(NOW), destination, hex"");
+        hookless.finalise(order, signatures, _solveParams(NOW), destination);
     }
 
     function _assertStatus(

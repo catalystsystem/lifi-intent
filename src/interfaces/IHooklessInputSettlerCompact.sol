@@ -18,6 +18,18 @@ interface IHooklessInputSettlerCompact {
      * withdrawn, the call reverts unless the caller is the owner.
      * @param destination Has to be the owner of the order: its purchaser, or its payout recipient if it was not
      * purchased.
+     */
+    function finalise(
+        StandardOrder calldata order,
+        bytes calldata signatures,
+        InputSettlerBase.SolveParams[] calldata solveParams,
+        bytes32 destination
+    ) external;
+
+    /**
+     * @notice Finalises a proven order through the signature of the standard settler's `finalise`. Makes no call.
+     * @param destination Has to be the owner of the order: its purchaser, or its payout recipient if it was not
+     * purchased.
      * @param call Has to be empty.
      */
     function finalise(
@@ -29,8 +41,9 @@ interface IHooklessInputSettlerCompact {
     ) external;
 
     /**
-     * @notice Buys an order: the caller pays the payout recipient the order's input less the purchase fee and the
-     * purchaser becomes the owner of the order. Anyone can call this function.
+     * @notice Buys an order that allows it, at the same price for every caller at any time before it expires: the
+     * caller pays the payout recipient the order's input less the purchase fee and the purchaser becomes the owner of
+     * the order. Anyone can call this function.
      * @param purchaser The new order owner. The leftmost 12 bytes are the lock tag the claim is paid under, 0
      * withdraws the token.
      */
