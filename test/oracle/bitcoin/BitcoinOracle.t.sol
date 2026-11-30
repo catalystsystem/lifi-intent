@@ -12,6 +12,8 @@ import {
     TxMerkleRootMismatch
 } from "src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
 
+import { BtcScript } from "src/integrations/oracles/bitcoin/external/library/BtcScript.sol";
+
 import { BitcoinOracle } from "src/integrations/oracles/bitcoin/BitcoinOracle.sol";
 import { MandateOutput } from "src/libs/MandateOutputEncodingLib.sol";
 import { OutputVerificationLib } from "src/libs/OutputVerificationLib.sol";
@@ -1299,6 +1301,48 @@ abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
         vm.prank(POSTER);
         bitcoinOracle.bond(ORDER_ID, output);
         _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Bonded);
+    }
+
+    /// @dev No bond can be posted for an output whose script cannot be built: no payment could prove it, so the bond
+    /// could only ever be slashed.
+    function test_revert_bond_unprovable_script() external {
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+        vm.warp(SLASH_TIME - 1 days);
+
+        // Not the Bitcoin marker.
+        MandateOutput memory output = _bondedOutput();
+        output.token = bytes32(uint256(output.token) | (1 << 255));
+        vm.expectRevert(BitcoinOracle.BadTokenFormat.selector);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+
+        // The unknown address type.
+        output.token = bytes32(bytes.concat(BITCOIN_AS_TOKEN, bytes1(0), bytes1(0)));
+        vm.expectRevert(BtcScript.NotImplemented.selector);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+
+        // An address type that does not exist.
+        output.token = bytes32(bytes.concat(BITCOIN_AS_TOKEN, bytes1(0), bytes1(0x06)));
+        vm.expectRevert(stdError.enumConversionError);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+
+        assertEq(collateral.balanceOf(POSTER), BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
+
+        // Every address type that verify can prove can be bonded.
+        for (uint8 addressType = 1; addressType < 6; ++addressType) {
+            output.token = bytes32(bytes.concat(BITCOIN_AS_TOKEN, bytes1(0), bytes1(addressType)));
+            _post(ORDER_ID, output, BOND);
+            _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Bonded);
+        }
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 5 * BOND);
     }
 
     function test_revert_bond_for_other_contexts() external {

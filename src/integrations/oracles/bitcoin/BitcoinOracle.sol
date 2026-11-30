@@ -561,6 +561,9 @@ contract BitcoinOracle is BaseInputOracle {
      * @dev The bond is registered before the token is called and only stands if the oracle then holds exactly the bond
      * more: a token that takes a fee on transfer cannot be used as collateral, and nothing can be withdrawn from
      * inside the transfer.
+     *
+     * The output passes the chain, settler, callback, script and context checks of verify: no bond can be posted for
+     * an output whose Bitcoin script cannot be built, which no payment could ever prove.
      * @param orderId Input chain order identifier.
      * @param output Payout output to back. Has to set a bond and a slashTime that has not been reached.
      */
@@ -571,6 +574,7 @@ contract BitcoinOracle is BaseInputOracle {
         address token = COLLATERAL_TOKEN;
         if (token == address(0)) revert NoCollateralToken();
         _validateOutput(output);
+        _bitcoinScript(output.token, output.recipient);
         (, uint128 amount,,, uint32 slashTime) = PayoutContextLib.decode(output.context);
         if (amount == 0) revert ZeroBond();
         if (block.timestamp >= slashTime) revert SlashTimePassed(slashTime);
