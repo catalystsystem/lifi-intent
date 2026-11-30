@@ -22,15 +22,36 @@ import { UnsignedPurchase } from "./UnsignedPurchase.sol";
 
 /**
  * @title Hookless Input Settler using an explicit escrow.
- * @notice Settles Bitcoin payout orders: a solver, as `order.user`, escrows one ERC-20 input for a Bitcoin payment
- * made by a user that has no key on this chain. Once the payment is proven anyone may finalise the order, which pays
- * the input to the order's owner: its purchaser, or else the payout recipient fixed in the output's context.
- * @dev Accepts only orders with exactly one ERC-20 input and one output carrying a valid payout context. There are no
- * callbacks, no signed finalisation, no refund before expiry, no fees on the input and no native inputs.
+ * @notice Escrows the single ERC-20 input of an order and pays it out once the order's output is proven filled. The
+ * order names who is paid, so settling it needs no action from whoever filled the output. This is the difference to
+ * InputSettlerEscrow, where the solver of the fill decides where the input goes:
+ * - Anyone can finalise a proven order. The input goes to the order's owner: the payout recipient named in the
+ * output's context, or the purchaser if the order was purchased.
+ * - Anyone can purchase an order that allows it, at any time before it expires and at one price for everyone: the
+ * input less the contract's purchase fee, paid to the payout recipient. The purchaser becomes the order's owner.
  *
- * If an order has not been finalised before `order.expires`, anyone may call `::refund` to return the input to
- * `order.user`. Finalise is not blocked after expiry: the first of the two wins. MIN_PROOF_WINDOW is the least time an
- * order leaves between the last valid payment and that race.
+ * It fits orders whose output is filled by a party that cannot, or should not have to, sign or send a transaction on
+ * this chain. `order.user` escrows the input and is refunded if the order expires without being finalised.
+ * @dev Accepts only orders with exactly one ERC-20 input and one output carrying a valid payout context, see
+ * PayoutContextLib. The settler uses the payout recipient and the purchase flag of that context. Its other fields
+ * belong to the output's oracle and are only checked for form. There is no signed finalisation, no refund before
+ * expiry, no fee on the input and no native input.
+ *
+ * Hookless: the settler calls only the input token, Permit2 and the input oracle. It never calls the owner, the solver
+ * or `order.user`, an order's output cannot carry callback data, and a finalisation carries no call.
+ *
+ * Before relying on it, note that:
+ * - The owner is paid by a plain token transfer, in a transaction and at a time it does not choose. Do not rely on a
+ * call to the owner to account for the payment. `finalise` with a `call` argument exists only for callers of the
+ * standard settler interface and reverts unless `call` is empty.
+ * - The solver attested for the fill has no claim on the input. Only the owner is paid.
+ * - A purchase costs the same before and after the output is proven. Once it is proven the purchaser carries no
+ * risk, so expect a purchasable order to pay its payout recipient the input less the purchase fee rather than the
+ * full input. The fee is set by the contract's owner within MAX_PURCHASE_FEE, see UnsignedPurchase.
+ * - A purchaser of an order that is never proven is not repaid: the input is refunded to `order.user`.
+ * - If an order has not been finalised before `order.expires`, anyone may call `::refund` to return the input to
+ * `order.user`. Finalise is not blocked after expiry: the first of the two wins. MIN_PROOF_WINDOW is the least time
+ * an order leaves between its fill deadline and that race.
  *
  * Every collection has to raise the escrow's balance by exactly the input amount, which rejects tokens that take a fee
  * from the amount transferred. Tokens that rebase, or that charge the sender on top of the amount, must not be
@@ -49,8 +70,9 @@ contract HooklessInputSettlerEscrow is
     using LibAddress for bytes32;
     using LibAddress for uint256;
 
+    /// @dev `finalise` was given a call. The settler makes no calls on finalisation.
     error CallNotSupported();
-    /// @dev Nothing can be called on Bitcoin: the output cannot carry callback data.
+    /// @dev The output carries callback data. Orders of this settler have no callbacks.
     error CallbackNotSupported();
     error DestinationNotOrderOwner(bytes32 orderOwner, bytes32 destination);
     /// @dev A collection did not increase the escrow's balance by exactly the input amount.
@@ -103,7 +125,7 @@ contract HooklessInputSettlerEscrow is
 
     /**
      * @notice Opens an order for `order.user`. The input is collected from msg.sender.
-     * @param order StandardOrder representing the payout order.
+     * @param order StandardOrder representing the order.
      */
     function open(
         StandardOrder calldata order
@@ -116,7 +138,7 @@ contract HooklessInputSettlerEscrow is
     /**
      * @notice Opens an order for `order.user`. The input is collected from `sponsor` through transferFrom, Permit2 or
      * ERC-3009.
-     * @param order StandardOrder representing the payout order.
+     * @param order StandardOrder representing the order.
      * @param sponsor Address to collect the input from.
      * @param signature Allowance signature from sponsor with a signature type encoded as:
      * - SIGNATURE_TYPE_PERMIT2:  b1:0x00 | bytes:signature
@@ -156,7 +178,7 @@ contract HooklessInputSettlerEscrow is
     }
 
     /**
-     * @notice Validates the shape of a payout order: exactly one ERC-20 input and one output with a payout context.
+     * @notice Validates the shape of an order: exactly one ERC-20 input and one output with a payout context.
      * @dev Only orders of this shape are ever Deposited, which the other entrypoints rely on.
      * @return token Token of the order's input.
      * @return amount Amount of the order's input.
@@ -255,7 +277,7 @@ contract HooklessInputSettlerEscrow is
 
     /**
      * @notice Refunds an order that has not been finalised before it expired. Anyone can call this function.
-     * @param order StandardOrder description of the payout order.
+     * @param order StandardOrder description of the order.
      */
     function refund(
         StandardOrder calldata order
@@ -273,7 +295,23 @@ contract HooklessInputSettlerEscrow is
     /**
      * @notice Finalises a proven order, paying its input to its owner. Anyone can call this function.
      * @dev Finalise is not blocked after the expiry of orders.
-     * @param order StandardOrder description of the payout order.
+     * @param order StandardOrder description of the order.
+     * @param solveParams Timestamp and attested solver of the fill of the order's output.
+     * @param destination Has to be the order's owner: its purchaser, or else its payout recipient.
+     */
+    function finalise(
+        StandardOrder calldata order,
+        SolveParams[] calldata solveParams,
+        bytes32 destination
+    ) external nonReentrant {
+        _finalise(order, solveParams, destination);
+    }
+
+    /**
+     * @notice Finalises a proven order through the signature of the standard settler's `finalise`. Anyone can call
+     * this function.
+     * @dev Makes no call: it is the function above for callers that pass a `call` argument.
+     * @param order StandardOrder description of the order.
      * @param solveParams Timestamp and attested solver of the fill of the order's output.
      * @param destination Has to be the order's owner: its purchaser, or else its payout recipient.
      * @param call Has to be empty.
@@ -285,6 +323,14 @@ contract HooklessInputSettlerEscrow is
         bytes calldata call
     ) external nonReentrant {
         if (call.length != 0) revert CallNotSupported();
+        _finalise(order, solveParams, destination);
+    }
+
+    function _finalise(
+        StandardOrder calldata order,
+        SolveParams[] calldata solveParams,
+        bytes32 destination
+    ) internal {
         _validateInputChain(order.originChainId);
 
         bytes32 orderId = order.orderIdentifier();
@@ -306,9 +352,10 @@ contract HooklessInputSettlerEscrow is
     /**
      * @notice Buys an order that allows it: the caller pays the order's payout recipient its input less the purchase
      * fee, and `purchaser` is paid the input once the order is finalised. Anyone can call this function.
-     * @dev A purchase is not tied to the fill. If the order is never proven it is refunded to `order.user` and the
-     * purchaser has no claim on anyone.
-     * @param order StandardOrder description of the payout order.
+     * @dev The price is the same for every caller and at any time before the order expires, whether or not its
+     * output has been filled or proven. If the order is never proven it is refunded to `order.user` and the purchaser
+     * has no claim on anyone.
+     * @param order StandardOrder description of the order.
      * @param purchaser The new order owner. An address as an identifier: the leftmost 12 bytes have to be 0.
      * @param minFee Reverts if the purchase fee is lower.
      */

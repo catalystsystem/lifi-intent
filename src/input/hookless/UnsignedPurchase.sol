@@ -12,9 +12,12 @@ import { LibAddress } from "../../libs/LibAddress.sol";
  * @title Unsigned Purchase
  * @notice Lets anyone buy a payout order: the purchaser pays the order's payout recipient its input less the purchase
  * fee and becomes the owner of the order, to be paid the full input once the order is finalised.
- * @dev Nobody signs a purchase. An order opts in through its payout context and the price is set by the contract: the
- * purchase fee is what the purchaser earns for carrying the risk that the order is never proven. A purchase has no
- * timing relation to the fill, a purchaser that buys an order that is not filled has no claim on anyone.
+ * @dev Nobody signs a purchase. An order opts in through its payout context and the price is set by the contract. It
+ * is the same for every purchaser and every order, and it does not change with time or with the state of the fill.
+ *
+ * The purchase fee is what the purchaser earns for carrying the risk that the order is never proven: a purchaser that
+ * buys an order that is not filled has no claim on anyone. An order can also be bought once it is proven, when that
+ * risk is gone, so a payout recipient that allows purchases should expect to be paid the input less the fee.
  *
  * The owner of the contract can only schedule the purchase fee, bounded by MAX_PURCHASE_FEE and delayed by
  * PURCHASE_FEE_CHANGE_DELAY. It has no power over any order or its funds.

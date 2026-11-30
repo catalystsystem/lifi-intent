@@ -75,7 +75,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](1);
         solveParams[0] = InputSettlerBase.SolveParams({ timestamp: timestamp, solver: solverId });
         vm.prank(relayer);
-        escrow.finalise(order, solveParams, destination, hex"");
+        escrow.finalise(order, solveParams, destination);
     }
 
     function _purchase(

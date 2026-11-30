@@ -175,7 +175,7 @@ contract BitcoinPayoutEscrowHandler is CommonBase {
             InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](1);
             solveParams[0] = InputSettlerBase.SolveParams({ timestamp: timestamps[i], solver: payoutRecipient });
             vm.prank(_actor(actorSeed));
-            try ESCROW.finalise(order, solveParams, orderOwner, hex"") {
+            try ESCROW.finalise(order, solveParams, orderOwner) {
                 _count("finalise");
             } catch { }
         }
