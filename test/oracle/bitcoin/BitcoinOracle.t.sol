@@ -1,2084 +1,533 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import { Test } from "forge-std/Test.sol";
+import { Test, stdError } from "forge-std/Test.sol";
 
-import { BtcPrism } from "src/integrations/oracles/bitcoin/external/BtcPrism.sol";
 import { Endian } from "src/integrations/oracles/bitcoin/external/Endian.sol";
-import { IBtcPrism } from "src/integrations/oracles/bitcoin/external/interfaces/IBtcPrism.sol";
-import { BtcProof, BtcTxProof, ScriptMismatch } from "src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
-import { BtcScript } from "src/integrations/oracles/bitcoin/external/library/BtcScript.sol";
+import { NoBlock, TooFewConfirmations } from "src/integrations/oracles/bitcoin/external/interfaces/IBtcTxVerifier.sol";
+import { BlockHashMismatch, BtcTxProof } from "src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
 
 import { BitcoinOracle } from "src/integrations/oracles/bitcoin/BitcoinOracle.sol";
-
-import { WormholeOracle } from "src/integrations/oracles/wormhole/WormholeOracle.sol";
-import { MandateOutput, MandateOutputEncodingLib } from "src/libs/MandateOutputEncodingLib.sol";
+import { MandateOutput } from "src/libs/MandateOutputEncodingLib.sol";
+import { OutputVerificationLib } from "src/libs/OutputVerificationLib.sol";
+import { FulfilmentLib } from "src/output/simple/FulfilmentLib.sol";
 import { RefEncodingLib } from "test/util/RefEncodingLib.sol";
 
-import { MockERC20 } from "../../mocks/MockERC20.sol";
-import { ExportedMessages } from "../wormhole/WormholeOracle.submit.t.sol";
-import "./blocksinfo.t.sol";
+contract PrismMock {
+    uint256 public getLatestBlockHeight;
+    mapping(uint256 => bytes32) public getBlockHash;
 
-contract BitcoinOracleHarness is BitcoinOracle {
-    constructor(
-        address _lightClient,
-        address disputedOrderFeeDestination,
-        address collateralToken,
-        uint64 _collateralMultiplier
-    ) payable BitcoinOracle(_lightClient, disputedOrderFeeDestination, collateralToken, _collateralMultiplier) { }
+    function setTip(
+        uint256 height
+    ) external {
+        getLatestBlockHeight = height;
+    }
 
-    function getProofPeriod(
-        uint256 confirmations
-    ) external pure returns (uint256) {
-        return _getProofPeriod(confirmations);
+    function setBlockHash(
+        uint256 height,
+        bytes32 blockHash
+    ) external {
+        getBlockHash[height] = blockHash;
     }
 }
 
-contract BitcoinOracleTest is Test {
-    event OutputClaimed(bytes32 indexed orderId, bytes32 outputId);
+/**
+ * @dev Fills are proven against blocks assembled by the test: a fill tag commits to the oracle address, so no mined
+ * transaction can carry one. Each block holds 2 transactions with the fill at index 1, and the light client is told the
+ * hash of that block.
+ */
+abstract contract BitcoinOracleTestBase is Test {
+    event OutputFilled(
+        bytes32 indexed orderId, bytes32 solver, uint32 timestamp, MandateOutput output, uint256 finalAmount
+    );
+    event OutputVerified(bytes32 verificationContext);
 
-    uint32 maxTimeIncrement = 1 days - 1;
+    uint256 constant BLOCK_HEIGHT = 858615;
+    uint32 constant BLOCK_TIME = 1724746618;
+    uint32 constant PREV_BLOCK_TIME = BLOCK_TIME - 1272;
+    uint64 constant SATS_AMOUNT = 563_119;
+    bytes20 constant PHASH = bytes20(0x93AB15e523955F293Df3A68029eC41E6b1ca1790);
+    bytes30 constant BITCOIN_AS_TOKEN = 0x000000000000000000000000BC0000000000000000000000000000000000;
+    bytes1 constant P2PKH = 0x01;
+    bytes1 constant P2WPKH = 0x03;
 
-    MockERC20 token;
+    bytes32 constant ORDER_ID = keccak256("orderId");
+    bytes32 constant SOLVER = keccak256("solver");
 
-    WormholeOracle wormholeOracle;
+    BitcoinOracle bitcoinOracle;
 
-    BtcPrism btcPrism;
-    BitcoinOracleHarness bitcoinOracle;
+    function _deploy() internal virtual returns (BitcoinOracle);
 
-    address disputedOrderFeeDestination = makeAddr("DISPUTED_ORDER_FEE_DESTINATION");
+    function _setTip(
+        uint256 height
+    ) internal virtual;
 
-    uint256 multiplier = 1e10 * 100;
+    function _setBlockHash(
+        uint256 height,
+        bytes32 blockHash
+    ) internal virtual;
+
+    function _gasSnapshotName() internal pure virtual returns (string memory);
 
     function setUp() public {
-        ExportedMessages messages = new ExportedMessages();
-        wormholeOracle = new WormholeOracle(address(this), address(messages));
-
-        token = new MockERC20("Mock ERC20", "MOCK", 18);
-
-        btcPrism = new BtcPrism(BLOCK_HEIGHT, BLOCK_HASH, BLOCK_TIME, EXPECTED_TARGET, false);
-
-        bitcoinOracle = new BitcoinOracleHarness(
-            address(btcPrism), disputedOrderFeeDestination, address(token), uint64(multiplier)
-        );
+        bitcoinOracle = _deploy();
     }
 
-    // --- Time To Confirmation --- //
+    // --- Order helpers --- //
 
-    function test_proof_period() external view {
-        assertEq(bitcoinOracle.getProofPeriod(1), 69 minutes + 7 minutes);
-        assertEq(bitcoinOracle.getProofPeriod(2), 93 minutes + 7 minutes);
-        assertEq(bitcoinOracle.getProofPeriod(3), 112 minutes + 7 minutes);
-        assertEq(bitcoinOracle.getProofPeriod(4), 131 minutes + 7 minutes);
-        assertEq(bitcoinOracle.getProofPeriod(5), 148 minutes + 7 minutes);
-        assertEq(bitcoinOracle.getProofPeriod(6), 165 minutes + 7 minutes);
-        assertEq(bitcoinOracle.getProofPeriod(7), 181 minutes + 7 minutes);
-    }
-
-    function test_proof_period_n(
-        uint8 n
-    ) external view {
-        assertEq(bitcoinOracle.getProofPeriod(7 + uint256(n)), 181 minutes + 7 minutes + uint256(n) * 15 minutes);
-    }
-
-    // --- Optimistic Component --- //
-    //  TODO: mock _resolveClaimed
-
-    //-- Claim
-
-    /// forge-config: default.isolate = true
-    function test_claim_gas() external {
-        test_claim(keccak256(bytes("solver")), keccak256(bytes("orderId")), 10 ** 18, makeAddr("caller"));
-    }
-
-    function test_claim(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller
-    ) public {
-        vm.assume(caller != address(bitcoinOracle) && caller != address(0));
-        vm.assume(caller != address(token));
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
+    function _output(
+        uint8 confirmations,
+        bytes memory context
+    ) internal view returns (MandateOutput memory) {
+        return MandateOutput({
+            oracle: bytes32(uint256(uint160(address(this)))),
             settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
+            chainId: block.chainid,
+            token: bytes32(bytes.concat(BITCOIN_AS_TOKEN, bytes1(confirmations), P2PKH)),
+            amount: SATS_AMOUNT,
             recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        bytes32 outputId = bitcoinOracle.outputIdentifier(output);
-
-        if (orderId == bytes32(0) || solver == bytes32(0)) {
-            vm.expectRevert(abi.encodeWithSignature("ZeroValue()"));
-            vm.prank(caller);
-            bitcoinOracle.claim(solver, orderId, output);
-            return;
-        }
-
-        vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-        vm.snapshotGasLastCall("oracle", "bitcoinOutputClaim");
-
-        (bytes32 solver_, uint32 claimTimestamp_, uint64 multiplier_, address sponsor_, address disputer_,) =
-            bitcoinOracle._claimedOrder(orderId, outputId);
-
-        assertEq(solver, solver_);
-        assertEq(block.timestamp, claimTimestamp_);
-        assertEq(multiplier, uint256(multiplier_));
-        assertEq(caller, sponsor_);
-        assertEq(address(0), disputer_);
-    }
-
-    // --- L-02: _readMultiplier truncation ---
-
-    /// @notice Regression test for L-02: _readMultiplier previously loaded 32 bytes via calldataload
-    /// but claim() stored the result as uint64, truncating the upper 192 bits. This caused claim() to
-    /// take collateral based on the full uint256 while _resolveClaimed returned only the truncated amount.
-    function test_L02_multiplier_truncation_strands_collateral() external {
-        bytes32 solver = keccak256(bytes("solver"));
-        bytes32 orderId = keccak256(bytes("orderId"));
-        uint64 amount = 1e9;
-        address caller = makeAddr("caller");
-
-        // A multiplier whose upper bits exceed uint64.max.
-        // uint64(bigMultiplier) == 2, so claim() stores 2 but uses the full value for safeTransferFrom.
-        uint256 bigMultiplier = (uint256(1) << 64) | uint256(2);
-
-        // Context encoding: 0xB0 marker (1 byte) + uint64 value (8 bytes) = 9 bytes.
-        // bigMultiplier is truncated to uint64 when packed, so only the lower 64 bits (== 2) are encoded.
-        bytes memory context = abi.encodePacked(bytes1(0xB0), uint64(bigMultiplier));
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
             callbackData: hex"",
             context: context
         });
+    }
 
-        // Mint enough so claim() can pull whatever it needs; we measure the actual transfer via balance delta.
-        token.mint(caller, type(uint128).max);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), type(uint256).max);
+    function _output() internal view returns (MandateOutput memory) {
+        return _output(0, hex"");
+    }
 
-        uint256 balanceBefore = token.balanceOf(caller);
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-        uint256 collateralPosted = balanceBefore - token.balanceOf(caller);
+    function _exclusiveContext(
+        bytes32 exclusiveFor,
+        uint32 startTime
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(bytes1(0xe0), exclusiveFor, startTime);
+    }
 
-        bytes32 outputId = bitcoinOracle.outputIdentifier(output);
-        (,, uint64 storedMultiplier,,,) = bitcoinOracle._claimedOrder(orderId, outputId);
+    function _isAttested(
+        bytes32 solver,
+        bytes32 orderId,
+        uint32 timestamp,
+        MandateOutput memory output
+    ) internal view returns (bool) {
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, timestamp, output);
+        return bitcoinOracle.hasAttested(payloads);
+    }
 
-        // _resolveClaimed uses the stored (truncated) multiplier to compute the return amount.
-        uint256 collateralRecoverable = uint256(amount) * uint256(storedMultiplier);
+    // --- Bitcoin helpers --- //
 
-        // This assertion FAILS: collateralPosted >> collateralRecoverable.
-        // The difference (amount * 2^64) is permanently stuck in the contract.
-        assertEq(
-            collateralPosted,
-            collateralRecoverable,
-            "L-02: collateral posted != collateral recoverable; excess is permanently stuck"
+    function _doubleSha(
+        bytes memory data
+    ) internal pure returns (bytes32) {
+        return sha256(bytes.concat(sha256(data)));
+    }
+
+    function _reverse(
+        bytes32 value
+    ) internal pure returns (bytes32) {
+        return bytes32(Endian.reverse256(uint256(value)));
+    }
+
+    function _p2pkh() internal pure returns (bytes memory) {
+        return abi.encodePacked(hex"76a914", PHASH, hex"88ac");
+    }
+
+    /// @dev Written independently of BitcoinOracle.fillTag & the production output hash.
+    function _tag(
+        bytes32 solver,
+        bytes32 orderId,
+        MandateOutput memory output
+    ) internal pure returns (bytes memory) {
+        bytes32 outputHash = keccak256(RefEncodingLib.encodeMandateOutputMemory(output));
+        return abi.encodePacked(hex"6a4c40", solver, keccak256(abi.encodePacked(orderId, outputHash)));
+    }
+
+    function _txOut(
+        uint64 sats,
+        bytes memory script
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(Endian.reverse64(sats), uint8(script.length), script);
+    }
+
+    /// @dev Version 1, 1 input without script, no locktime.
+    function _rawTx(
+        uint8 numOutputs,
+        bytes memory outputs
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            hex"01000000",
+            hex"01",
+            keccak256("prevTx"),
+            uint32(0),
+            hex"00",
+            hex"ffffffff",
+            numOutputs,
+            outputs,
+            uint32(0)
         );
     }
 
-    function test_revert_claim_solver_0(
-        bytes32 orderId,
-        address caller,
-        uint64 amount
-    ) external {
-        bytes32 solver = bytes32(0);
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(bitcoinOracle) && caller != address(0));
-        vm.assume(caller != address(token));
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        vm.expectRevert(abi.encodeWithSignature("ZeroValue()"));
-        bitcoinOracle.claim(solver, orderId, output);
-    }
-
-    function test_revert_claim_amount_0(
-        bytes32 solver,
-        uint64 amount,
-        address caller
-    ) external {
-        bytes32 orderId = bytes32(0);
-        vm.assume(solver != bytes32(0));
-        vm.assume(caller != address(bitcoinOracle) && caller != address(0));
-        vm.assume(caller != address(token));
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        vm.expectRevert(abi.encodeWithSignature("ZeroValue()"));
-        bitcoinOracle.claim(solver, orderId, output);
-    }
-
-    function test_revert_claim_twice(
+    function _fillTx(
         bytes32 solver,
         bytes32 orderId,
-        uint64 amount,
-        address caller
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(bitcoinOracle) && caller != address(0));
-        vm.assume(caller != address(token));
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        vm.prank(caller);
-        vm.expectRevert(abi.encodeWithSignature("AlreadyClaimed(bytes32)", solver));
-        bitcoinOracle.claim(solver, orderId, output);
+        MandateOutput memory output
+    ) internal pure returns (bytes memory) {
+        return _rawTx(2, bytes.concat(_txOut(SATS_AMOUNT, _p2pkh()), _txOut(0, _tag(solver, orderId, output))));
     }
 
-    //-- Dispute
-
-    /// forge-config: default.isolate = true
-    function test_dispute_gas() external {
-        test_dispute(
-            keccak256(bytes("solver")), keccak256(bytes("orderId")), 10 ** 18, makeAddr("caller"), makeAddr("disputer")
+    function _header(
+        bytes32 previousBlock,
+        bytes32 merkleRoot,
+        uint32 time
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            hex"00000020", previousBlock, merkleRoot, Endian.reverse32(time), hex"763d0317", hex"00000000"
         );
     }
 
-    function test_dispute(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
+    function _previousHeader() internal pure returns (bytes memory) {
+        return _header(keccak256("previousPreviousBlock"), keccak256("previousMerkleRoot"), PREV_BLOCK_TIME);
+    }
 
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
+    /// @notice Includes rawTx in the block at BLOCK_HEIGHT and makes that block the tip of the light client.
+    function _include(
+        bytes memory rawTx
+    ) internal returns (BtcTxProof memory proof) {
+        bytes32 leaf = _doubleSha(rawTx);
+        bytes32 sibling = keccak256("sibling");
+        bytes32 merkleRoot = _doubleSha(abi.encodePacked(_reverse(sibling), leaf));
+        bytes memory header = _header(_doubleSha(_previousHeader()), merkleRoot, BLOCK_TIME);
 
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
+        _setTip(BLOCK_HEIGHT);
+        _setBlockHash(BLOCK_HEIGHT, _reverse(_doubleSha(header)));
+
+        return BtcTxProof({
+            blockHeader: header,
+            txId: _reverse(leaf),
+            txIndex: 1,
+            txMerkleProof: abi.encodePacked(sibling),
+            rawTx: rawTx
         });
-        bytes32 outputId = bitcoinOracle.outputIdentifier(output);
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.prank(disputer);
-        bitcoinOracle.dispute(orderId, output);
-        vm.snapshotGasLastCall("oracle", "bitcoinOutputDispute");
-
-        (
-            bytes32 solver_,
-            uint32 claimTimestamp_,
-            uint64 multiplier_,
-            address sponsor_,
-            address disputer_,
-            uint32 disputeTimestamp_
-        ) = bitcoinOracle._claimedOrder(orderId, outputId);
-
-        assertEq(solver, solver_);
-        assertEq(block.timestamp, claimTimestamp_);
-        assertEq(multiplier, uint256(multiplier_));
-        assertEq(caller, sponsor_);
-        assertEq(disputer, disputer_);
-        assertEq(block.timestamp + 93 minutes, disputeTimestamp_);
     }
 
-    function test_revert_dispute_too_late(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.warp(block.timestamp + 1 days);
-
-        vm.prank(disputer);
-        vm.expectRevert(abi.encodeWithSignature("TooLate()"));
-        bitcoinOracle.dispute(orderId, output);
-    }
-
-    function test_revert_dispute_no_collateral(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(amount != 0);
-
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        vm.prank(disputer);
-        vm.expectRevert(
-            abi.encodeWithSignature(
-                "ERC20InsufficientAllowance(address,uint256,uint256)",
-                address(bitcoinOracle),
-                0,
-                collateralAmount * bitcoinOracle.CHALLENGER_COLLATERAL_FACTOR()
-            )
-        );
-        bitcoinOracle.dispute(orderId, output);
-    }
-
-    function test_revert_dispute_not_claimed(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = amount * multiplier;
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.prank(disputer);
-        vm.expectRevert(abi.encodeWithSignature("NotClaimed()"));
-        bitcoinOracle.dispute(orderId, output);
-    }
-
-    function test_revert_dispute_twice(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.prank(disputer);
-        bitcoinOracle.dispute(orderId, output);
-
-        vm.expectRevert(abi.encodeWithSignature("AlreadyDisputed(address)", disputer));
-        bitcoinOracle.dispute(orderId, output);
-    }
-
-    //-- Optimistic Verification
-
-    /// forge-config: default.isolate = true
-    function test_optimistically_verify_gas() external {
-        test_optimistically_verify(
-            keccak256(bytes("solver")), keccak256(bytes("orderId")), 10 ** 18, makeAddr("caller"), makeAddr("disputer")
-        );
-    }
-
-    function test_optimistically_verify(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-        bytes32 outputId = bitcoinOracle.outputIdentifier(output);
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        vm.warp(block.timestamp + 131 minutes + 1);
-
-        bitcoinOracle.optimisticallyVerify(orderId, output);
-        vm.snapshotGasLastCall("oracle", "bitcoinOPVerify");
-
-        (
-            bytes32 solver_,
-            uint32 claimTimestamp_,
-            uint64 multiplier_,
-            address sponsor_,
-            address disputer_,
-            uint32 disputeTimestamp_
-        ) = bitcoinOracle._claimedOrder(orderId, outputId);
-
-        assertEq(solver, solver_);
-        assertEq(0, claimTimestamp_);
-        assertEq(0, uint256(multiplier_));
-        assertEq(address(0), sponsor_);
-        assertEq(address(0), disputer_);
-        assertEq(0, disputeTimestamp_);
-    }
-
-    function test_revert_op_verify_disputed(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.prank(disputer);
-        bitcoinOracle.dispute(orderId, output);
-
-        vm.warp(block.timestamp + 131 minutes + 1);
-
-        vm.expectRevert(abi.encodeWithSignature("Disputed()"));
-        bitcoinOracle.optimisticallyVerify(orderId, output);
-    }
-
-    function test_revert_op_verify_not_claimed(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        vm.warp(block.timestamp + 131 minutes + 1);
-
-        vm.expectRevert(abi.encodeWithSignature("NotClaimed()"));
-        bitcoinOracle.optimisticallyVerify(orderId, output);
-    }
-
-    function test_revert_op_verify_too_early(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        vm.warp(block.timestamp + 131 minutes);
-
-        vm.expectRevert(abi.encodeWithSignature("TooEarly()"));
-        bitcoinOracle.optimisticallyVerify(orderId, output);
-    }
-
-    //-- Finalise Dispute
-
-    /// forge-config: default.isolate = true
-    function test_finalise_dispute_gas() external {
-        test_finalise_dispute(
-            keccak256(bytes("solver")), keccak256(bytes("orderId")), 10 ** 18, makeAddr("caller"), makeAddr("disputer")
-        );
-    }
-
-    function test_finalise_dispute(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-        bytes32 outputId = bitcoinOracle.outputIdentifier(output);
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.prank(disputer);
-        bitcoinOracle.dispute(orderId, output);
-
-        (
-            bytes32 solver_,
-            uint32 claimTimestamp_,
-            uint64 multiplier_,
-            address sponsor_,
-            address disputer_,
-            uint32 disputeTimestamp_
-        ) = bitcoinOracle._claimedOrder(orderId, outputId);
-
-        assertEq(solver, solver_);
-        assertEq(block.timestamp, claimTimestamp_);
-        assertEq(multiplier, uint256(multiplier_));
-        assertEq(caller, sponsor_);
-        assertEq(disputer, disputer_);
-        assertEq(block.timestamp + 93 minutes, disputeTimestamp_);
-
-        vm.warp(block.timestamp + 1 days);
-        bitcoinOracle.finaliseDispute(orderId, output);
-        vm.snapshotGasLastCall("oracle", "bitcoinFinaliseDispute");
-
-        (solver_, claimTimestamp_, multiplier_, sponsor_, disputer_, disputeTimestamp_) =
-            bitcoinOracle._claimedOrder(orderId, outputId);
-
-        assertEq(solver, solver_);
-        assertEq(0, claimTimestamp_);
-        assertEq(0, uint256(multiplier_));
-        assertEq(address(0), sponsor_);
-        assertEq(address(0), disputer_);
-        assertEq(0, disputeTimestamp_);
-    }
-
-    function test_revert_finalise_dispute_too_early(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.prank(disputer);
-        bitcoinOracle.dispute(orderId, output);
-
-        vm.warp(block.timestamp + 69 minutes);
-
-        vm.expectRevert(abi.encodeWithSignature("TooEarly()"));
-        bitcoinOracle.finaliseDispute(orderId, output);
-    }
-
-    function test_revert_finalise_dispute_not_disputed(
-        bytes32 solver,
-        bytes32 orderId,
-        uint64 amount,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(disputer != address(0));
-        vm.assume(caller != address(0));
-        vm.assume(orderId != bytes32(0));
-
-        vm.assume(caller != address(token));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            settler: bytes32(uint256(uint160(address(bitcoinOracle)))),
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: uint256(amount),
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        // We need the
-        uint256 collateralAmount = amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        vm.warp(block.timestamp + 1 days);
-
-        vm.expectRevert(abi.encodeWithSignature("NotDisputed()"));
-        bitcoinOracle.finaliseDispute(orderId, output);
-    }
-
-    // --- Transaction Verification --- //
+    // --- Verify --- //
 
     /// forge-config: default.isolate = true
     function test_verify_gas() external {
-        test_verify_as_filler(keccak256(bytes("solver")), keccak256(bytes("orderId")), makeAddr("caller"));
+        test_verify(SOLVER, ORDER_ID, makeAddr("caller"));
     }
 
-    function test_verify_as_filler(
+    function test_verify(
         bytes32 solver,
         bytes32 orderId,
         address caller
     ) public {
         vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
+        vm.assume(caller != address(this));
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(solver, orderId, output));
 
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(this)))),
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
+        assertEq(bitcoinOracle.fillTag(solver, orderId, output), _tag(solver, orderId, output));
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        // Check for a refund of collateral.
-        assertEq(token.balanceOf(address(bitcoinOracle)), collateralAmount);
-        assertEq(token.balanceOf(caller), 0);
-        {
-            BtcTxProof memory inclusionProof = BtcTxProof({
-                blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-            });
-
-            bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-            vm.snapshotGasLastCall("oracle", "bitcoinVerify");
-        }
-        // Check if the payload has been correctly stored for both a input oracle and output oracle.
-
-        // Output oracle (as filler)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(BLOCK_TIME), output);
-        bytes[] memory payloads = new bytes[](1);
-        payloads[0] = payload;
-        bool fillerValid = bitcoinOracle.hasAttested(payloads);
-        assertEq(fillerValid, true);
-
-        // Check for a refund of collateral.
-        assertEq(token.balanceOf(caller), collateralAmount);
-        assertEq(token.balanceOf(address(bitcoinOracle)), 0);
-
-        // TODO: implement this check without stack too deep
-        // Check that storage has been correctly updated.
-        // (bytes32 solver_, uint32 claimTimestamp_, uint64 multiplier_, address sponsor_, address disputer_,) =
-        //     bitcoinOracle._claimedOrder(orderId, outputId);
-
-        // assertEq(bytes32(0), solver_);
-        // assertEq(0, claimTimestamp_);
-        // assertEq(0, uint256(multiplier_));
-        // assertEq(address(0), sponsor_);
-        // assertEq(address(0), disputer_);
-    }
-
-    function test_verify_as_oracle(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
+        emit OutputFilled(orderId, solver, BLOCK_TIME, output, SATS_AMOUNT);
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputVerified(proof.txId);
 
+        // Anyone can submit the proof; the solver is the one named on Bitcoin.
         vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
+        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, proof, 0);
+        vm.snapshotGasLastCall("oracle", _gasSnapshotName());
 
-        // Check for a refund of collateral.
-        assertEq(token.balanceOf(address(bitcoinOracle)), collateralAmount);
-        assertEq(token.balanceOf(caller), 0);
-        {
-            BtcTxProof memory inclusionProof = BtcTxProof({
-                blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-            });
+        assertTrue(_isAttested(solver, orderId, BLOCK_TIME, output));
+        // The attestation belongs to output.oracle, the caller of hasAttested.
+        vm.prank(caller);
+        assertFalse(_isAttested(solver, orderId, BLOCK_TIME, output));
+        assertFalse(_isAttested(bytes32(uint256(solver) ^ 1), orderId, BLOCK_TIME, output));
 
-            bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-            vm.snapshotGasLastCall("oracle", "bitcoinVerify");
-        }
-        // Input Oracle (as oracle)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(BLOCK_TIME), output);
-        bool oracleValid =
-            bitcoinOracle.isProven(block.chainid, bitcoinOracleBytes32, bitcoinOracleBytes32, keccak256(payload));
-        assertEq(oracleValid, true);
-
-        // Check for a refund of collateral.
-        assertEq(token.balanceOf(caller), collateralAmount);
-        assertEq(token.balanceOf(address(bitcoinOracle)), 0);
-
-        // TODO: implement this check without stack too deep
-        // Check that storage has been correctly updated.
-        // (bytes32 solver_, uint32 claimTimestamp_, uint64 multiplier_, address sponsor_, address disputer_,) =
-        //     bitcoinOracle._claimedOrder(orderId, outputId);
-
-        // assertEq(bytes32(0), solver_);
-        // assertEq(0, claimTimestamp_);
-        // assertEq(0, uint256(multiplier_));
-        // assertEq(address(0), sponsor_);
-        // assertEq(address(0), disputer_);
-
-        // Try to claim the transaction again.
-        vm.expectRevert(abi.encodeWithSignature("AlreadyClaimed(bytes32)", solver));
-        bitcoinOracle.claim(keccak256(abi.encodePacked(solver)), orderId, output);
+        // Proving twice is harmless.
+        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(solver, orderId, BLOCK_TIME, output));
     }
 
-    function test_verify_custom_multiplier_as_filler(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        uint8 custom_multiplier
-    ) external {
-        vm.assume(custom_multiplier != 0);
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(this)))),
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: abi.encodePacked(bytes1(0xB0), uint64(custom_multiplier))
-        });
-
-        uint256 collateralAmount = output.amount * uint256(custom_multiplier);
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        bytes32 outputId = bitcoinOracle.outputIdentifier(output);
-
-        vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        (,, uint64 multiplier_,,,) = bitcoinOracle._claimedOrder(orderId, outputId);
-
-        assertEq(custom_multiplier, multiplier_);
-
-        // Check for a refund of collateral.
-        assertEq(token.balanceOf(address(bitcoinOracle)), collateralAmount);
-        assertEq(token.balanceOf(caller), 0);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-
-        // Check if the payload has been correctly stored for both a input oracle and output oracle.
-
-        // Output oracle (as filler)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(BLOCK_TIME), output);
-        bytes[] memory payloads = new bytes[](1);
-        payloads[0] = payload;
-        bool fillerValid = bitcoinOracle.hasAttested(payloads);
-        assertEq(fillerValid, true);
-    }
-
-    function test_verify_custom_multiplier_as_oracle(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        uint8 custom_multiplier
-    ) external {
-        vm.assume(custom_multiplier != 0);
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: abi.encodePacked(bytes1(0xB0), uint64(custom_multiplier))
-        });
-
-        uint256 collateralAmount = output.amount * uint256(custom_multiplier);
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        bytes32 outputId = bitcoinOracle.outputIdentifier(output);
-
-        vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        (,, uint64 multiplier_,,,) = bitcoinOracle._claimedOrder(orderId, outputId);
-
-        assertEq(custom_multiplier, multiplier_);
-
-        // Check for a refund of collateral.
-        assertEq(token.balanceOf(address(bitcoinOracle)), collateralAmount);
-        assertEq(token.balanceOf(caller), 0);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-
-        // Input Oracle (as oracle)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(BLOCK_TIME), output);
-        bool oracleValid =
-            bitcoinOracle.isProven(block.chainid, bitcoinOracleBytes32, bitcoinOracleBytes32, keccak256(payload));
-        assertEq(oracleValid, true);
-    }
-
-    function test_verify_after_dispute(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        address disputer
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
-        vm.assume(disputer != address(0));
-        vm.assume(disputer != address(bitcoinOracle));
-        vm.assume(disputer != address(token));
-        vm.assume(caller != disputer);
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        uint256 disputeAmount = collateralAmount * bitcoinOracle.DISPUTED_ORDER_FEE_FRACTION();
-        token.mint(disputer, disputeAmount);
-        vm.prank(disputer);
-        token.approve(address(bitcoinOracle), disputeAmount);
-
-        vm.prank(disputer);
-        bitcoinOracle.dispute(orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-    }
-
-    function test_revert_verify_no_claim(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert(abi.encodeWithSignature("NotClaimed()"));
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-    }
-
-    /// forge-config: default.isolate = true
-    function test_verify_embed_gas() external {
-        test_verify_embed_as_filler(keccak256(bytes("solver")), keccak256(bytes("orderId")), makeAddr("caller"));
-    }
-
-    function test_verify_embed_as_filler(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(this)))),
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", EMBED_UTXO_TYPE)
-            ),
-            recipient: bytes32(EMBED_PHASH),
-            amount: EMBED_SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: EMBEDDED_DATA_RETURN,
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER,
-            txId: EMBED_TX_ID,
-            txIndex: EMBED_TX_INDEX,
-            txMerkleProof: EMBED_TX_MERKLE_PROOF,
-            rawTx: EMBED_RAW_TX
-        });
-
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, EMBED_TX_OUTPUT_INDEX);
-        vm.snapshotGasLastCall("oracle", "bitcoinVerifyWithEmbed");
-
-        // Check if the payload has been correctly stored for both a input oracle and output oracle.
-
-        // Output oracle (as filler)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(BLOCK_TIME), output);
-        bytes[] memory payloads = new bytes[](1);
-        payloads[0] = payload;
-        bool fillerValid = bitcoinOracle.hasAttested(payloads);
-        assertEq(fillerValid, true);
-    }
-
-    function test_verify_embed_as_oracle(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-        vm.assume(caller != address(bitcoinOracle));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", EMBED_UTXO_TYPE)
-            ),
-            recipient: bytes32(EMBED_PHASH),
-            amount: EMBED_SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: EMBEDDED_DATA_RETURN,
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER,
-            txId: EMBED_TX_ID,
-            txIndex: EMBED_TX_INDEX,
-            txMerkleProof: EMBED_TX_MERKLE_PROOF,
-            rawTx: EMBED_RAW_TX
-        });
-
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, EMBED_TX_OUTPUT_INDEX);
-        vm.snapshotGasLastCall("oracle", "bitcoinVerifyWithEmbed");
-
-        // Input Oracle (as oracle)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(BLOCK_TIME), output);
-        bool oracleValid =
-            bitcoinOracle.isProven(block.chainid, bitcoinOracleBytes32, bitcoinOracleBytes32, keccak256(payload));
-        assertEq(oracleValid, true);
-    }
-
-    function test_revert_script_mismatch_verify_embed(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        bytes calldata remoteCall
-    ) external {
-        vm.assume(keccak256(EMBEDDED_DATA_RETURN) != keccak256(remoteCall));
-        vm.assume(remoteCall.length <= type(uint32).max);
-        vm.assume(remoteCall.length > 0);
-
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", EMBED_UTXO_TYPE)
-            ),
-            recipient: bytes32(EMBED_PHASH),
-            amount: EMBED_SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: remoteCall,
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER,
-            txId: EMBED_TX_ID,
-            txIndex: EMBED_TX_INDEX,
-            txMerkleProof: EMBED_TX_MERKLE_PROOF,
-            rawTx: EMBED_RAW_TX
-        });
-
-        vm.expectRevert(
-            abi.encodeWithSignature(
-                "ScriptMismatch(bytes,bytes)", BtcScript.embedOpReturn(remoteCall), EMBEDDED_DATA_OP_RETURN_SCRIPT
-            )
+    function test_verify_second_fill_of_transaction() external {
+        MandateOutput memory output = _output();
+        bytes32 otherOrderId = keccak256("otherOrderId");
+        bytes memory outputs = bytes.concat(
+            _txOut(SATS_AMOUNT, _p2pkh()),
+            _txOut(0, _tag(SOLVER, ORDER_ID, output)),
+            _txOut(SATS_AMOUNT, _p2pkh()),
+            _txOut(0, _tag(SOLVER, otherOrderId, output))
         );
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, EMBED_TX_OUTPUT_INDEX);
+        BtcTxProof memory proof = _include(_rawTx(4, outputs));
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        bitcoinOracle.verify(otherOrderId, output, BLOCK_HEIGHT, proof, 2);
+        assertTrue(_isAttested(SOLVER, ORDER_ID, BLOCK_TIME, output));
+        assertTrue(_isAttested(SOLVER, otherOrderId, BLOCK_TIME, output));
+
+        // Each payment fills the order of its own tag only.
+        vm.expectPartialRevert(BitcoinOracle.WrongCommitment.selector);
+        bitcoinOracle.verify(otherOrderId, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    function test_revert_txo_mismatch_verify_embed(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        bytes calldata remoteCall
+    function test_verify_with_previous_block_header() external {
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+
+        assertTrue(_isAttested(SOLVER, ORDER_ID, PREV_BLOCK_TIME, output));
+        assertFalse(_isAttested(SOLVER, ORDER_ID, BLOCK_TIME, output));
+    }
+
+    function test_revert_verify_with_broken_previous_block_header() external {
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+        bytes memory otherHeader = _header(bytes32(0), bytes32(0), PREV_BLOCK_TIME - 1 days);
+
+        vm.expectPartialRevert(BitcoinOracle.BlockhashMismatch.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, otherHeader);
+    }
+
+    function test_verify_after_confirmations() external {
+        MandateOutput memory output = _output(3, hex"");
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+
+        _setTip(BLOCK_HEIGHT + 1);
+        vm.expectRevert(abi.encodeWithSelector(TooFewConfirmations.selector, 2, 3));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        _setTip(BLOCK_HEIGHT + 2);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(SOLVER, ORDER_ID, BLOCK_TIME, output));
+    }
+
+    // --- Fill tag --- //
+
+    /// @dev The same payment cannot be reused for another order.
+    function test_revert_wrong_order(
+        bytes32 otherOrderId
     ) external {
-        vm.assume(keccak256(EMBEDDED_DATA_RETURN) != keccak256(remoteCall));
-        vm.assume(remoteCall.length <= type(uint32).max);
-        vm.assume(remoteCall.length > 0);
+        vm.assume(otherOrderId != ORDER_ID);
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
 
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", bytes1(0x04))
-            ),
-            recipient: bytes32(EMBED_PHASH),
-            amount: EMBED_SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: remoteCall,
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER,
-            txId: EMBED_TX_ID,
-            txIndex: EMBED_TX_INDEX,
-            txMerkleProof: EMBED_TX_MERKLE_PROOF,
-            rawTx: EMBED_RAW_TX
-        });
-
-        vm.expectRevert();
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, EMBED_TX_OUTPUT_INDEX);
+        vm.expectPartialRevert(BitcoinOracle.WrongCommitment.selector);
+        bitcoinOracle.verify(otherOrderId, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    function test_verify_with_previous_block_header(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
+    /// @dev The same payment cannot be reused for an output that only differs outside of the payment itself.
+    function test_revert_wrong_output_oracle() external {
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+
+        output.oracle = bytes32(uint256(output.oracle) + 1);
+        vm.expectPartialRevert(BitcoinOracle.WrongCommitment.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    function test_revert_payment_without_tag() external {
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_rawTx(1, _txOut(SATS_AMOUNT, _p2pkh())));
+
+        vm.expectRevert(stdError.indexOOBError);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    function test_revert_invalid_tag() external {
+        MandateOutput memory output = _output();
+        bytes memory tag = _tag(SOLVER, ORDER_ID, output);
+
+        // The payment is followed by another payment.
+        bytes memory outputs = bytes.concat(_txOut(SATS_AMOUNT, _p2pkh()), _txOut(SATS_AMOUNT, _p2pkh()));
+        BtcTxProof memory proof = _include(_rawTx(2, outputs));
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidFillTag.selector, _p2pkh()));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        // The tag carries trailing data.
+        bytes memory longTag = bytes.concat(tag, hex"00");
+        proof = _include(_rawTx(2, bytes.concat(_txOut(SATS_AMOUNT, _p2pkh()), _txOut(0, longTag))));
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidFillTag.selector, longTag));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        // The tag is not an OP_RETURN.
+        tag[0] = 0x6b;
+        proof = _include(_rawTx(2, bytes.concat(_txOut(SATS_AMOUNT, _p2pkh()), _txOut(0, tag))));
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidFillTag.selector, tag));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    function test_revert_solver_0() external {
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(bytes32(0), ORDER_ID, output));
+
+        vm.expectRevert(BitcoinOracle.ZeroValue.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    // --- Context --- //
+
+    function test_verify_limit_context() external {
+        MandateOutput memory output = _output(0, hex"00");
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(SOLVER, ORDER_ID, BLOCK_TIME, output));
+    }
+
+    function test_verify_exclusive(
+        bytes32 otherSolver,
+        uint32 startTime
     ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
+        vm.assume(otherSolver != bytes32(0) && otherSolver != SOLVER);
+        MandateOutput memory output = _output(0, _exclusiveContext(SOLVER, startTime));
 
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(this)))),
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
+        // The exclusive solver can always fill.
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(SOLVER, ORDER_ID, BLOCK_TIME, output));
 
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX, PREV_BLOCK_HEADER);
-
-        // Output oracle (as filler)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(PREV_BLOCK_TIME), output);
-        bytes[] memory payloads = new bytes[](1);
-        payloads[0] = payload;
-        bool fillerValid = bitcoinOracle.hasAttested(payloads);
-        assertEq(fillerValid, true);
+        // Others only with a fill at or after startTime. The time of the proof is irrelevant.
+        proof = _include(_fillTx(otherSolver, ORDER_ID, output));
+        vm.warp(type(uint32).max);
+        if (startTime > BLOCK_TIME) {
+            vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.ExclusiveTo.selector, SOLVER));
+        }
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertEq(_isAttested(otherSolver, ORDER_ID, BLOCK_TIME, output), startTime <= BLOCK_TIME);
     }
 
-    function test_revert_verify_with_broken_previous_block_header(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) external {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
+    function test_revert_unsupported_context() external {
+        // Dutch auction.
+        MandateOutput memory output = _output(0, abi.encodePacked(bytes1(0x01), uint32(0), uint32(0), uint256(0)));
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+        vm.expectRevert(BitcoinOracle.NotImplemented.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
 
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert();
-        bitcoinOracle.verify(
-            orderId,
-            output,
-            BLOCK_HEIGHT,
-            inclusionProof,
-            TX_OUTPUT_INDEX,
-            abi.encodePacked(PREV_BLOCK_HEADER, bytes1(0x01))
-        );
+        // Exclusive limit with a missing byte.
+        output = _output(0, abi.encodePacked(bytes1(0xe0), SOLVER, bytes3(0)));
+        proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+        vm.expectRevert(FulfilmentLib.InvalidContextDataLength.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    function test_verify_after_block_submission(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
+    function test_revert_callback() external {
+        MandateOutput memory output = _output();
+        output.callbackData = hex"01";
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
 
-        IBtcPrism(bitcoinOracle.LIGHT_CLIENT()).submit(NEXT_BLOCK_HEIGHT, NEXT_BLOCK_HEADER);
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bytes32(uint256(uint160(address(this)))),
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-
-        // Output oracle (as filler)
-        bytes memory payload =
-            RefEncodingLib.encodeFillDescriptionMemory(solver, orderId, uint32(BLOCK_TIME), output);
-        bytes[] memory payloads = new bytes[](1);
-        payloads[0] = payload;
-        bool fillerValid = bitcoinOracle.hasAttested(payloads);
-        assertEq(fillerValid, true);
+        vm.expectRevert(BitcoinOracle.CallbackNotSupported.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    /// --- Invalid test cases --- ///
+    // --- Output --- //
 
-    function test_revert_bitcoin_transaction_too_old(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
+    function test_revert_wrong_chain() external {
+        MandateOutput memory output = _output();
+        output.chainId = block.chainid + 1;
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
 
-        IBtcPrism(bitcoinOracle.LIGHT_CLIENT()).submit(NEXT_BLOCK_HEIGHT, NEXT_BLOCK_HEADER);
+        vm.expectPartialRevert(OutputVerificationLib.WrongChain.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
 
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME + 1 days + 1);
+    function test_revert_wrong_settler() external {
+        MandateOutput memory output = _output();
+        output.settler = bytes32(uint256(output.settler) + 1);
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
 
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert(abi.encodeWithSignature("TooLate()"));
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
+        vm.expectPartialRevert(OutputVerificationLib.WrongOutputSettler.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
 
     function test_revert_bad_amount(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        uint64 diffAmount
-    ) public {
-        vm.assume(diffAmount != 0);
+        uint64 amount
+    ) external {
+        vm.assume(amount != SATS_AMOUNT);
+        MandateOutput memory output = _output();
+        output.amount = amount;
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
 
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        IBtcPrism(bitcoinOracle.LIGHT_CLIENT()).submit(NEXT_BLOCK_HEIGHT, NEXT_BLOCK_HEADER);
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT + diffAmount,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert(abi.encodeWithSignature("BadAmount()"));
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
+        vm.expectRevert(BitcoinOracle.BadAmount.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    function test_revert_block_hash_mismatch(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) public {
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
+    function test_revert_bad_token() external {
+        MandateOutput memory output = _output();
+        output.token = bytes32(uint256(output.token) | (1 << 255));
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
 
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        bytes32 expectedBlockHash = this._getBlockHashFromHeader(NEXT_BLOCK_HEADER);
-        bytes32 actualBlockHash = this._getPreviousBlockHashFromHeader(inclusionProof.blockHeader);
-        vm.expectRevert(
-            abi.encodeWithSignature("BlockhashMismatch(bytes32,bytes32)", actualBlockHash, expectedBlockHash)
-        );
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX, NEXT_BLOCK_HEADER);
+        vm.expectRevert(BitcoinOracle.BadTokenFormat.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    function test_revert_bad_token(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        bytes32 badTokenIdentifier
-    ) public {
-        vm.assume(bytes30(badTokenIdentifier) != 0x000000000000000000000000BC0000000000000000000000000000000000);
+    /// @dev A script that extends the recipient script (here by OP_0, which makes it unspendable) is not a payment.
+    function test_revert_recipient_script_with_trailing_byte() external {
+        MandateOutput memory output = _output();
+        bytes memory paidScript = bytes.concat(_p2pkh(), hex"00");
+        bytes memory outputs =
+            bytes.concat(_txOut(SATS_AMOUNT, paidScript), _txOut(0, _tag(SOLVER, ORDER_ID, output)));
+        BtcTxProof memory proof = _include(_rawTx(2, outputs));
 
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: badTokenIdentifier,
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert(abi.encodeWithSignature("BadTokenFormat()"));
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
+        vm.expectRevert(abi.encodeWithSignature("ScriptMismatch(bytes,bytes)", _p2pkh(), paidScript));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    function test_revert_wrong_utxo_type(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        bytes1 wrongUTXOType
-    ) public {
-        vm.assume(wrongUTXOType != UTXO_TYPE);
-
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", wrongUTXOType)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert();
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-    }
-
-    function test_revert_wrong_utxo_type_P2WPKH(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller
-    ) public {
-        bytes1 wrongUTXOType = 0x03;
-
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", wrongUTXOType)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert();
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
-    }
-
-    function test_revert_no_block(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        uint256 blockHeight
-    ) public {
-        vm.assume(blockHeight > BLOCK_HEIGHT);
-
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(hex"000000000000000000000000BC000000000000000000000000000000000000", UTXO_TYPE)
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
-
-        vm.expectRevert(abi.encodeWithSignature("NoBlock(uint256,uint256)", BLOCK_HEIGHT, blockHeight));
-        bitcoinOracle.verify(orderId, output, blockHeight, inclusionProof, TX_OUTPUT_INDEX);
-    }
-
-    function test_revert_not_enough_confirmations(
-        bytes32 solver,
-        bytes32 orderId,
-        address caller,
-        bytes1 confirmations
-    ) public {
-        vm.assume(uint8(confirmations) > 1);
-
-        vm.assume(solver != bytes32(0));
-        vm.assume(orderId != bytes32(0));
-        vm.assume(caller != address(0));
-
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
-        bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
-        MandateOutput memory output = MandateOutput({
-            oracle: bitcoinOracleBytes32,
-            settler: bitcoinOracleBytes32,
-            token: bytes32(
-                bytes.concat(
-                    hex"000000000000000000000000BC0000000000000000000000000000000000", confirmations, UTXO_TYPE
-                )
-            ),
-            recipient: bytes32(PHASH),
-            amount: SATS_AMOUNT,
-            chainId: uint32(block.chainid),
-            callbackData: hex"",
-            context: hex""
-        });
-
-        uint256 collateralAmount = output.amount * multiplier;
-        token.mint(caller, collateralAmount);
-        vm.prank(caller);
-        token.approve(address(bitcoinOracle), collateralAmount);
-
-        vm.prank(caller);
-        bitcoinOracle.claim(solver, orderId, output);
-
-        BtcTxProof memory inclusionProof = BtcTxProof({
-            blockHeader: BLOCK_HEADER, txId: TX_ID, txIndex: TX_INDEX, txMerkleProof: TX_MERKLE_PROOF, rawTx: RAW_TX
-        });
+    function test_revert_wrong_recipient_script() external {
+        MandateOutput memory output = _output();
+        // Same hash, another address type than the P2PKH that was paid.
+        output.token = bytes32(bytes.concat(BITCOIN_AS_TOKEN, bytes1(0), P2WPKH));
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
 
         vm.expectRevert(
-            abi.encodeWithSignature("TooFewConfirmations(uint256,uint256)", 1, uint256(uint8(confirmations)))
+            abi.encodeWithSignature("ScriptMismatch(bytes,bytes)", abi.encodePacked(hex"0014", PHASH), _p2pkh())
         );
-        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, inclusionProof, TX_OUTPUT_INDEX);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
 
-    function _getBlockHashFromHeader(
-        bytes calldata blockHeader
-    ) public pure returns (bytes32 blockHash) {
-        blockHash = BtcProof.getBlockHash(blockHeader);
+    // --- Light client --- //
+
+    function test_revert_no_block() external {
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+
+        vm.expectRevert(abi.encodeWithSelector(NoBlock.selector, BLOCK_HEIGHT, BLOCK_HEIGHT + 1));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT + 1, proof, 0);
     }
 
-    function _getPreviousBlockHashFromHeader(
-        bytes calldata blockHeader
-    ) public pure returns (bytes32 previousBlockHash) {
-        previousBlockHash = bytes32(Endian.reverse256(uint256(bytes32(blockHeader[4:36]))));
+    function test_revert_block_hash_mismatch() external {
+        MandateOutput memory output = _output();
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+        // The light client follows a chain that does not hold the block.
+        _setBlockHash(BLOCK_HEIGHT, keccak256("otherBlock"));
+
+        vm.expectPartialRevert(BlockHashMismatch.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+}
+
+contract BitcoinOracleTest is BitcoinOracleTestBase {
+    PrismMock prism;
+
+    function _deploy() internal override returns (BitcoinOracle) {
+        prism = new PrismMock();
+        return new BitcoinOracle(address(prism));
+    }
+
+    function _setTip(
+        uint256 height
+    ) internal override {
+        prism.setTip(height);
+    }
+
+    function _setBlockHash(
+        uint256 height,
+        bytes32 blockHash
+    ) internal override {
+        prism.setBlockHash(height, blockHash);
+    }
+
+    function _gasSnapshotName() internal pure override returns (string memory) {
+        return "bitcoinVerify";
     }
 }

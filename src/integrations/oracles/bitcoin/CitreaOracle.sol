@@ -15,11 +15,8 @@ interface ICitrea {
  */
 contract CitreaOracle is BitcoinOracle {
     constructor(
-        address _citrea,
-        address autoDisputedCollateralTo,
-        address collateralToken,
-        uint64 _collateralMultiplier
-    ) payable BitcoinOracle(_citrea, autoDisputedCollateralTo, collateralToken, _collateralMultiplier) { }
+        address _citrea
+    ) payable BitcoinOracle(_citrea) { }
 
     function _getLatestBlockHeight() internal view override returns (uint256 currentHeight) {
         return currentHeight = ICitrea(LIGHT_CLIENT).blockNumber();
