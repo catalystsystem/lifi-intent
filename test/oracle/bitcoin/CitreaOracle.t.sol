@@ -27,9 +27,11 @@ contract CitreaMock is ICitrea {
 contract CitreaOracleTest is BitcoinOracleTestBase {
     CitreaMock citrea;
 
-    function _deploy() internal override returns (BitcoinOracle) {
+    function _deploy(
+        address collateralToken
+    ) internal override returns (BitcoinOracle) {
         citrea = new CitreaMock();
-        return new CitreaOracle(address(citrea));
+        return new CitreaOracle(address(citrea), collateralToken);
     }
 
     function _setTip(

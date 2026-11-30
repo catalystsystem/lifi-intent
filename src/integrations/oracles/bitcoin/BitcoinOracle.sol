@@ -7,18 +7,22 @@ import { NoBlock, TooFewConfirmations } from "./external/interfaces/IBtcTxVerifi
 import { BtcProof, BtcTxProof, ScriptMismatch } from "./external/library/BtcProof.sol";
 import { AddressType, BtcScript } from "./external/library/BtcScript.sol";
 
+import { IERC20 } from "openzeppelin/token/ERC20/IERC20.sol";
+import { SafeERC20 } from "openzeppelin/token/ERC20/utils/SafeERC20.sol";
+
 import { AssemblyLib } from "../../../libs/AssemblyLib.sol";
 import { LibAddress } from "../../../libs/LibAddress.sol";
 import { MandateOutput, MandateOutputEncodingLib } from "../../../libs/MandateOutputEncodingLib.sol";
 import { OutputVerificationLib } from "../../../libs/OutputVerificationLib.sol";
+import { PayoutContextLib } from "../../../libs/PayoutContextLib.sol";
 
 import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
 import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
 
 /**
  * @notice Attests to fills made on Bitcoin. The Bitcoin transaction is the only registration of a fill: it names the
- * solver and commits to the order and output, so the oracle holds no per-order state before the proof and anyone can
- * submit the proof.
+ * solver and commits to the order and output, so anyone can submit the proof. The oracle has no owner and the only
+ * funds it holds are the bonds posted for payout outputs.
  *
  * @dev A fill is 2 consecutive transaction outputs:
  * 1. The payment: exactly output.amount sats to the script described by output.token & output.recipient.
@@ -46,28 +50,68 @@ import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
  * encoded in the token as the right most byte. Another byte of the token is used to set confirmations as a uint8.
  * The result is the token is: 30B: BITCOIN_AS_TOKEN | 1B: Confirmations | 1B: Address type.
  *
- * Supported contexts are empty, limit (0x00) and exclusive limit (0xe0), as described by FulfilmentLib. Outputs with
- * callback data cannot be filled: nothing can be called on Bitcoin.
+ * Supported contexts are empty, limit (0x00) and exclusive limit (0xe0), as described by FulfilmentLib, and payout
+ * (0xb1), as described by PayoutContextLib. Outputs with callback data cannot be filled: nothing can be called on
+ * Bitcoin.
+ *
+ * Payout outputs are paid by wallets that cannot add a fill tag. Their fill is the payment alone and the solver is the
+ * payoutRecipient of the context. Without a commitment the oracle cannot tell which order a payment was meant for: any
+ * payment of the amount to the script proves every payout output that names them, whenever it was made. Their Bitcoin
+ * address has to be used for 1 order only. No record of used payments is kept: whoever proved a look-alike order first
+ * could otherwise block the real one.
+ *
+ * A payout output may be backed by a bond of COLLATERAL_TOKEN, which has to transfer exact amounts and must not
+ * rebase. Bonds are keyed by fillCommitment(orderId, output):
+ * - None    -> Bonded:  bond(), before slashTime.
+ * - None    -> Proven:  proof at or before slashTime. No bond can be posted afterwards.
+ * - Bonded  -> Proven:  proof at or before slashTime. The poster is credited.
+ * - Bonded  -> Slashed: proof or slash() after slashTime. The beneficiary is credited.
+ * A proof attests in every state. Credits are pulled with withdraw(): no token is moved by a proof or a slash.
+ * Nothing forces a bond to be posted, whoever relies on one has to see it Bonded first.
  *
  * 0xB17C012
  */
 contract BitcoinOracle is BaseInputOracle {
     using LibAddress for address;
+    using LibAddress for bytes32;
 
     error BadAmount();
     error BadTokenFormat();
     error BlockhashMismatch(bytes32 actual, bytes32 proposed);
     error CallbackNotSupported();
     error ExclusiveTo(bytes32 solver);
+    error InvalidBondPayment(uint256 expectedBalance, uint256 actualBalance);
+    error InvalidBondState(BondState state);
     error InvalidFillTag(bytes script);
+    error NoCollateralToken();
+    error NoCredit();
     error NotImplemented();
+    error NotSlashable(uint32 slashTime);
+    error SlashTimePassed(uint32 slashTime);
     error WrongCommitment(bytes32 actual, bytes32 expected);
+    error ZeroBond();
     error ZeroValue();
 
+    event BondPosted(bytes32 indexed orderId, bytes32 commitment, address poster, uint256 amount);
+    event BondReleased(bytes32 indexed orderId, bytes32 commitment, address poster, uint256 amount);
+    event BondSlashed(bytes32 indexed orderId, bytes32 commitment, address beneficiary, uint256 amount);
+    event CreditWithdrawn(address indexed account, uint256 amount);
     event OutputFilled(
         bytes32 indexed orderId, bytes32 solver, uint32 timestamp, MandateOutput output, uint256 finalAmount
     );
     event OutputVerified(bytes32 verificationContext);
+
+    enum BondState {
+        None,
+        Bonded,
+        Proven,
+        Slashed
+    }
+
+    struct Bond {
+        address poster;
+        BondState state;
+    }
 
     /// @notice The Bitcoin Identifier (0xBC) is set in the 20'th byte (from right). This ensures
     /// implementations that are only reading the last 20 bytes, still notice this is a Bitcoin address.
@@ -79,11 +123,20 @@ contract BitcoinOracle is BaseInputOracle {
     uint256 constant FILL_TAG_LENGTH = 3 + 32 + 32;
 
     address public immutable LIGHT_CLIENT;
+    /// @notice Token of every bond. Has to transfer exact amounts and must not rebase. No bond can be posted if 0.
+    address public immutable COLLATERAL_TOKEN;
+
+    /// @notice Bond of a payout output, by fillCommitment(orderId, output).
+    mapping(bytes32 commitment => Bond) public bonds;
+    /// @notice Collateral owed to an account: released and slashed bonds that have not been withdrawn.
+    mapping(address account => uint256 amount) public credits;
 
     constructor(
-        address _lightClient
+        address _lightClient,
+        address _collateralToken
     ) payable {
         LIGHT_CLIENT = _lightClient;
+        COLLATERAL_TOKEN = _collateralToken;
     }
 
     //--- Light Client Helpers ---//
@@ -116,7 +169,7 @@ contract BitcoinOracle is BaseInputOracle {
     // --- Fill Tag --- //
 
     /**
-     * @notice The commitment a fill tag must carry for an output of an order.
+     * @notice The commitment a fill tag must carry for an output of an order. Is also the key of the output's bond.
      * @param orderId Input chain order identifier.
      * @param output Output to fill.
      * @return commitment keccak256(orderId | outputHash).
@@ -269,22 +322,27 @@ contract BitcoinOracle is BaseInputOracle {
     // --- Validation --- //
 
     /**
-     * @notice Verifies the existence of a Bitcoin transaction with sufficient confirmations and returns the payment
-     * and fill tag of a fill.
-     * @param minConfirmations Number of confirmations before transaction is considered valid.
-     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
-     * @param inclusionProof Proof for transaction & transaction data.
-     * @param txOutIndex Output index of the payment. The fill tag is read from txOutIndex + 1.
-     * @return sats Value of the payment.
-     * @return paymentScript Output script of the payment.
-     * @return tagScript Output script of the output after the payment.
+     * @notice Validates that an output is to be filled on Bitcoin through this oracle.
+     * @param output Output to validate.
      */
-    function _validateUnderlyingPayment(
+    function _validateOutput(
+        MandateOutput calldata output
+    ) internal view {
+        OutputVerificationLib._isThisChain(output.chainId);
+        OutputVerificationLib._isThisOutputSettler(output.settler);
+        if (output.callbackData.length != 0) revert CallbackNotSupported();
+    }
+
+    /**
+     * @notice Loads the hash of a Bitcoin block that has sufficient confirmations.
+     * @param minConfirmations Number of confirmations before a transaction is considered valid.
+     * @param blockNum Bitcoin block number.
+     * @return blockHash Hash of the block according to the light client.
+     */
+    function _getConfirmedBlockHash(
         uint256 minConfirmations,
-        uint256 blockNum,
-        BtcTxProof calldata inclusionProof,
-        uint256 txOutIndex
-    ) internal view returns (uint256 sats, bytes memory paymentScript, bytes memory tagScript) {
+        uint256 blockNum
+    ) internal view returns (bytes32 blockHash) {
         uint256 currentHeight = _getLatestBlockHeight();
 
         if (currentHeight < blockNum) revert NoBlock(currentHeight, blockNum);
@@ -300,11 +358,24 @@ contract BitcoinOracle is BaseInputOracle {
         // Load the expected hash for blockNum. This is the "security" call of the light client.
         // If block hash matches the hash of inclusionProof.blockHeader then we know it is a
         // valid block.
-        bytes32 blockHash = _getBlockHash(blockNum);
+        return _getBlockHash(blockNum);
+    }
 
-        // This function validates that blockHash == hash(inclusionProof.blockHeader);
-        // Fails if txOutIndex + 1 does not exist.
-        return BtcProof.validateTxData(blockHash, inclusionProof, txOutIndex);
+    /**
+     * @notice Validates that a transaction output pays an output.
+     * @param output Output to prove has been filled.
+     * @param sats Value of the transaction output.
+     * @param paymentScript Output script of the transaction output.
+     */
+    function _validatePayment(
+        MandateOutput calldata output,
+        uint256 sats,
+        bytes memory paymentScript
+    ) internal pure {
+        bytes memory outputScript = _bitcoinScript(output.token, output.recipient);
+        if (!BtcProof.compareScripts(outputScript, paymentScript)) revert ScriptMismatch(outputScript, paymentScript);
+        // The exact amount is required: a payment is bound to this output, not to a minimum.
+        if (sats != output.amount) revert BadAmount();
     }
 
     /**
@@ -339,6 +410,70 @@ contract BitcoinOracle is BaseInputOracle {
     }
 
     /**
+     * @notice Verifies the payment and the fill tag of a fill.
+     * @param orderId Input chain order identifier.
+     * @param output Output to prove has been filled.
+     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
+     * @param inclusionProof Proof for transaction & transaction data.
+     * @param txOutIndex Output index of the payment. The fill tag is read from txOutIndex + 1.
+     * @param timestamp Timestamp of fill.
+     * @return solver Solver named by the fill tag.
+     */
+    function _verifyTaggedFill(
+        bytes32 orderId,
+        MandateOutput calldata output,
+        uint256 blockNum,
+        BtcTxProof calldata inclusionProof,
+        uint256 txOutIndex,
+        uint32 timestamp
+    ) internal view returns (bytes32 solver) {
+        bytes32 blockHash = _getConfirmedBlockHash(_getNumConfirmations(output.token), blockNum);
+        // This function validates that blockHash == hash(inclusionProof.blockHeader);
+        // Fails if txOutIndex + 1 does not exist.
+        (uint256 sats, bytes memory paymentScript, bytes memory tagScript) =
+            BtcProof.validateTxData(blockHash, inclusionProof, txOutIndex);
+        _validatePayment(output, sats, paymentScript);
+
+        bytes32 commitment;
+        (solver, commitment) = _readFillTag(tagScript);
+        if (solver == bytes32(0)) revert ZeroValue();
+        bytes32 expectedCommitment = fillCommitment(orderId, output);
+        if (commitment != expectedCommitment) revert WrongCommitment(commitment, expectedCommitment);
+
+        _validateContext(output.context, solver, timestamp);
+    }
+
+    /**
+     * @notice Verifies the payment of a payout output and settles its bond.
+     * @dev No fill tag is read: the payment may be the last output of its transaction.
+     * @param orderId Input chain order identifier.
+     * @param output Output to prove has been filled. Its context is a payout context.
+     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
+     * @param inclusionProof Proof for transaction & transaction data.
+     * @param txOutIndex Output index of the payment.
+     * @return solver payoutRecipient of the payout context.
+     */
+    function _verifyPayout(
+        bytes32 orderId,
+        MandateOutput calldata output,
+        uint256 blockNum,
+        BtcTxProof calldata inclusionProof,
+        uint256 txOutIndex
+    ) internal returns (bytes32 solver) {
+        uint128 amount;
+        bytes32 beneficiary;
+        uint32 slashTime;
+        (solver, amount,, beneficiary, slashTime) = PayoutContextLib.decode(output.context);
+
+        bytes32 blockHash = _getConfirmedBlockHash(_getNumConfirmations(output.token), blockNum);
+        // This function validates that blockHash == hash(inclusionProof.blockHeader);
+        (uint256 sats, bytes memory paymentScript) = BtcProof.validateTx(blockHash, inclusionProof, txOutIndex);
+        _validatePayment(output, sats, paymentScript);
+
+        if (amount != 0) _settleBond(orderId, output, amount, beneficiary, slashTime);
+    }
+
+    /**
      * @notice Verifies an output to have been paid on Bitcoin and attests to the fill.
      * @param orderId Input chain order identifier.
      * @param output Output to prove has been filled.
@@ -355,25 +490,11 @@ contract BitcoinOracle is BaseInputOracle {
         uint256 txOutIndex,
         uint32 timestamp
     ) internal {
-        OutputVerificationLib._isThisChain(output.chainId);
-        OutputVerificationLib._isThisOutputSettler(output.settler);
-        if (output.callbackData.length != 0) revert CallbackNotSupported();
+        _validateOutput(output);
 
-        bytes32 token = output.token;
-        (uint256 sats, bytes memory paymentScript, bytes memory tagScript) =
-            _validateUnderlyingPayment(_getNumConfirmations(token), blockNum, inclusionProof, txOutIndex);
-
-        bytes memory outputScript = _bitcoinScript(token, output.recipient);
-        if (!BtcProof.compareScripts(outputScript, paymentScript)) revert ScriptMismatch(outputScript, paymentScript);
-        // The exact amount is required: the tag binds the payment to this output, not to a minimum.
-        if (sats != output.amount) revert BadAmount();
-
-        (bytes32 solver, bytes32 commitment) = _readFillTag(tagScript);
-        if (solver == bytes32(0)) revert ZeroValue();
-        bytes32 expectedCommitment = fillCommitment(orderId, output);
-        if (commitment != expectedCommitment) revert WrongCommitment(commitment, expectedCommitment);
-
-        _validateContext(output.context, solver, timestamp);
+        bytes32 solver = PayoutContextLib.isPayoutContext(output.context)
+            ? _verifyPayout(orderId, output, blockNum, inclusionProof, txOutIndex)
+            : _verifyTaggedFill(orderId, output, blockNum, inclusionProof, txOutIndex, timestamp);
 
         bytes32 fillDescriptionHash = MandateOutputEncodingLib.hashFillDescription(solver, orderId, timestamp, output);
         _attestations[block.chainid][output.oracle][address(this).toIdentifier()][fillDescriptionHash] = true;
@@ -384,12 +505,14 @@ contract BitcoinOracle is BaseInputOracle {
 
     /**
      * @notice Validate an output has been included in a block with appropriate confirmation.
-     * @dev Permissionless and repeatable: the solver is read from the Bitcoin transaction.
+     * @dev Permissionless and repeatable: the solver is read from the Bitcoin transaction, or from the context of a
+     * payout output.
      * @param orderId Input chain order identifier.
      * @param output Output to prove has been filled.
      * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
      * @param inclusionProof Context required to validate an output has been filled.
-     * @param txOutIndex Index of the payment in the transaction being proved. The fill tag is the next output.
+     * @param txOutIndex Index of the payment in the transaction being proved. The fill tag is the next output, which
+     * is not read for a payout output.
      */
     function verify(
         bytes32 orderId,
@@ -413,7 +536,8 @@ contract BitcoinOracle is BaseInputOracle {
      * @param output Output to prove has been filled.
      * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
      * @param inclusionProof Context required to validate an output has been filled.
-     * @param txOutIndex Index of the payment in the transaction being proved. The fill tag is the next output.
+     * @param txOutIndex Index of the payment in the transaction being proved. The fill tag is the next output, which
+     * is not read for a payout output.
      * @param previousBlockHeader Header of the block before blockNum. Timestamp will be collected from this header.
      */
     function verify(
@@ -427,5 +551,125 @@ contract BitcoinOracle is BaseInputOracle {
         // The proof validation checks that inclusionProof.blockHeader is 80 bytes.
         uint32 timestamp = _getTimestampOfPreviousBlock(previousBlockHeader, inclusionProof.blockHeader);
         _verify(orderId, output, blockNum, inclusionProof, txOutIndex, timestamp);
+    }
+
+    // --- Bonds --- //
+
+    /**
+     * @notice Posts the bond of a payout output. The caller is the poster: it is credited the bond if the output is
+     * proven at or before slashTime, otherwise the bond goes to the beneficiary of the output.
+     * @dev The bond is registered before the token is called and only stands if the oracle then holds exactly the bond
+     * more: a token that takes a fee on transfer cannot be used as collateral, and nothing can be withdrawn from
+     * inside the transfer.
+     * @param orderId Input chain order identifier.
+     * @param output Payout output to back. Has to set a bond and a slashTime that has not been reached.
+     */
+    function bond(
+        bytes32 orderId,
+        MandateOutput calldata output
+    ) external {
+        address token = COLLATERAL_TOKEN;
+        if (token == address(0)) revert NoCollateralToken();
+        _validateOutput(output);
+        (, uint128 amount,,, uint32 slashTime) = PayoutContextLib.decode(output.context);
+        if (amount == 0) revert ZeroBond();
+        if (block.timestamp >= slashTime) revert SlashTimePassed(slashTime);
+
+        bytes32 commitment = fillCommitment(orderId, output);
+        BondState state = bonds[commitment].state;
+        if (state != BondState.None) revert InvalidBondState(state);
+        bonds[commitment] = Bond({ poster: msg.sender, state: BondState.Bonded });
+        emit BondPosted(orderId, commitment, msg.sender, amount);
+
+        uint256 expectedBalance = IERC20(token).balanceOf(address(this)) + amount;
+        SafeERC20.safeTransferFrom(IERC20(token), msg.sender, address(this), amount);
+        uint256 actualBalance = IERC20(token).balanceOf(address(this));
+        if (actualBalance != expectedBalance) revert InvalidBondPayment(expectedBalance, actualBalance);
+    }
+
+    /**
+     * @notice Slashes the bond of a payout output that was not proven by its slashTime. Anyone can call this function.
+     * @dev The output is not validated beyond its context: only an output that passed bond() can be Bonded.
+     * @param orderId Input chain order identifier.
+     * @param output Payout output whose bond was posted.
+     */
+    function slash(
+        bytes32 orderId,
+        MandateOutput calldata output
+    ) external {
+        (, uint128 amount,, bytes32 beneficiary, uint32 slashTime) = PayoutContextLib.decode(output.context);
+        if (block.timestamp <= slashTime) revert NotSlashable(slashTime);
+
+        bytes32 commitment = fillCommitment(orderId, output);
+        BondState state = bonds[commitment].state;
+        if (state != BondState.Bonded) revert InvalidBondState(state);
+        _slash(orderId, commitment, amount, beneficiary);
+    }
+
+    /**
+     * @notice Pays the caller the collateral it has been credited.
+     */
+    function withdraw() external {
+        uint256 amount = credits[msg.sender];
+        if (amount == 0) revert NoCredit();
+        credits[msg.sender] = 0;
+
+        SafeERC20.safeTransfer(IERC20(COLLATERAL_TOKEN), msg.sender, amount);
+
+        emit CreditWithdrawn(msg.sender, amount);
+    }
+
+    /**
+     * @notice Settles the bond of a payout output that has been proven, by the time of the proof alone.
+     * @dev Only None and Bonded are left: each bond is credited once and a proof can be repeated freely. A proof at or
+     * before slashTime closes an output without a bond, so that none can be posted for an order that is complete.
+     * @param orderId Input chain order identifier.
+     * @param output Proven payout output.
+     * @param amount Bond of the output. Not 0.
+     * @param beneficiary Identifier of the address that receives a slashed bond.
+     * @param slashTime Timestamp after which the bond can be slashed.
+     */
+    function _settleBond(
+        bytes32 orderId,
+        MandateOutput calldata output,
+        uint128 amount,
+        bytes32 beneficiary,
+        uint32 slashTime
+    ) internal {
+        bytes32 commitment = fillCommitment(orderId, output);
+        Bond storage proven = bonds[commitment];
+        BondState state = proven.state;
+        if (state > BondState.Bonded) return;
+
+        if (block.timestamp <= slashTime) {
+            proven.state = BondState.Proven;
+            if (state == BondState.Bonded) {
+                address poster = proven.poster;
+                credits[poster] += amount;
+                emit BondReleased(orderId, commitment, poster, amount);
+            }
+        } else if (state == BondState.Bonded) {
+            _slash(orderId, commitment, amount, beneficiary);
+        }
+    }
+
+    /**
+     * @notice Moves a Bonded bond to Slashed and credits its beneficiary.
+     * @param orderId Input chain order identifier.
+     * @param commitment Key of the bond. Has to be Bonded.
+     * @param amount Bond of the output.
+     * @param beneficiary Identifier of the address that receives the bond.
+     */
+    function _slash(
+        bytes32 orderId,
+        bytes32 commitment,
+        uint128 amount,
+        bytes32 beneficiary
+    ) internal {
+        bonds[commitment].state = BondState.Slashed;
+        address account = beneficiary.fromIdentifier();
+        credits[account] += amount;
+
+        emit BondSlashed(orderId, commitment, account, amount);
     }
 }

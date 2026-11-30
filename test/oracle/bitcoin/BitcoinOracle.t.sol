@@ -5,11 +5,17 @@ import { Test, stdError } from "forge-std/Test.sol";
 
 import { Endian } from "src/integrations/oracles/bitcoin/external/Endian.sol";
 import { NoBlock, TooFewConfirmations } from "src/integrations/oracles/bitcoin/external/interfaces/IBtcTxVerifier.sol";
-import { BlockHashMismatch, BtcTxProof } from "src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
+import {
+    BlockHashMismatch,
+    BtcTxProof,
+    TxIDMismatch,
+    TxMerkleRootMismatch
+} from "src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
 
 import { BitcoinOracle } from "src/integrations/oracles/bitcoin/BitcoinOracle.sol";
 import { MandateOutput } from "src/libs/MandateOutputEncodingLib.sol";
 import { OutputVerificationLib } from "src/libs/OutputVerificationLib.sol";
+import { PayoutContextLib } from "src/libs/PayoutContextLib.sol";
 import { FulfilmentLib } from "src/output/simple/FulfilmentLib.sol";
 import { RefEncodingLib } from "test/util/RefEncodingLib.sol";
 
@@ -32,11 +38,101 @@ contract PrismMock {
 }
 
 /**
+ * @dev Minimal ERC20 that can misbehave: burn a fee out of what the recipient receives, refuse to move, or call out
+ * while it moves.
+ */
+contract CollateralMock {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    uint256 public fee;
+    bool public frozen;
+
+    address hookTarget;
+    bytes hookData;
+    uint256 public hookRuns;
+    uint256 public hookSuccesses;
+    uint256 public hookFailures;
+
+    function mint(
+        address to,
+        uint256 amount
+    ) external {
+        balanceOf[to] += amount;
+    }
+
+    function setFee(
+        uint256 fee_
+    ) external {
+        fee = fee_;
+    }
+
+    function setFrozen(
+        bool frozen_
+    ) external {
+        frozen = frozen_;
+    }
+
+    /// @notice Makes the token call target with data after each of its next runs movements.
+    function setHook(
+        address target,
+        bytes calldata data,
+        uint256 runs
+    ) external {
+        hookTarget = target;
+        hookData = data;
+        hookRuns = runs;
+    }
+
+    function approve(
+        address spender,
+        uint256 amount
+    ) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(
+        address to,
+        uint256 amount
+    ) external returns (bool) {
+        _move(msg.sender, to, amount);
+        return true;
+    }
+
+    function transferFrom(
+        address from,
+        address to,
+        uint256 amount
+    ) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        _move(from, to, amount);
+        return true;
+    }
+
+    function _move(
+        address from,
+        address to,
+        uint256 amount
+    ) internal {
+        require(!frozen, "frozen");
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount - fee;
+        if (hookRuns != 0) {
+            --hookRuns;
+            (bool success,) = hookTarget.call(hookData);
+            if (success) ++hookSuccesses;
+            else ++hookFailures;
+        }
+    }
+}
+
+/**
  * @dev Fills are proven against blocks assembled by the test: a fill tag commits to the oracle address, so no mined
  * transaction can carry one. Each block holds 2 transactions with the fill at index 1, and the light client is told the
  * hash of that block.
  */
-abstract contract BitcoinOracleTestBase is Test {
+abstract contract BitcoinOracleFixture is Test {
     event OutputFilled(
         bytes32 indexed orderId, bytes32 solver, uint32 timestamp, MandateOutput output, uint256 finalAmount
     );
@@ -54,9 +150,19 @@ abstract contract BitcoinOracleTestBase is Test {
     bytes32 constant ORDER_ID = keccak256("orderId");
     bytes32 constant SOLVER = keccak256("solver");
 
-    BitcoinOracle bitcoinOracle;
+    address constant PAYOUT_RECIPIENT = 0x1111111111111111111111111111111111111111;
+    address constant BENEFICIARY = 0x2222222222222222222222222222222222222222;
+    address constant POSTER = 0x3333333333333333333333333333333333333333;
+    uint128 constant BOND = 25e6;
+    uint32 constant SLASH_TIME = 1_800_000_000;
 
-    function _deploy() internal virtual returns (BitcoinOracle);
+    BitcoinOracle bitcoinOracle;
+    CollateralMock collateral;
+
+    /// @dev Deploys the oracle together with a new light client.
+    function _deploy(
+        address collateralToken
+    ) internal virtual returns (BitcoinOracle);
 
     function _setTip(
         uint256 height
@@ -67,10 +173,9 @@ abstract contract BitcoinOracleTestBase is Test {
         bytes32 blockHash
     ) internal virtual;
 
-    function _gasSnapshotName() internal pure virtual returns (string memory);
-
-    function setUp() public {
-        bitcoinOracle = _deploy();
+    function setUp() public virtual {
+        collateral = new CollateralMock();
+        bitcoinOracle = _deploy(address(collateral));
     }
 
     // --- Order helpers --- //
@@ -100,6 +205,71 @@ abstract contract BitcoinOracleTestBase is Test {
         uint32 startTime
     ) internal pure returns (bytes memory) {
         return abi.encodePacked(bytes1(0xe0), exclusiveFor, startTime);
+    }
+
+    function _id(
+        address account
+    ) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(account)));
+    }
+
+    /// @dev Written independently of PayoutContextLib.encode.
+    function _rawPayoutContext(
+        bytes32 payoutRecipient,
+        uint128 bondAmount,
+        uint8 flags,
+        bytes32 beneficiary,
+        uint32 slashTime
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(bytes1(0xb1), payoutRecipient, bondAmount, flags, beneficiary, slashTime);
+    }
+
+    /// @dev Payout output without a bond.
+    function _payoutOutput() internal view returns (MandateOutput memory) {
+        return _output(0, _rawPayoutContext(_id(PAYOUT_RECIPIENT), 0, 0, bytes32(0), 0));
+    }
+
+    function _bondedOutput(
+        uint128 bondAmount,
+        uint32 slashTime
+    ) internal view returns (MandateOutput memory) {
+        return _output(0, _rawPayoutContext(_id(PAYOUT_RECIPIENT), bondAmount, 0, _id(BENEFICIARY), slashTime));
+    }
+
+    function _bondedOutput() internal view returns (MandateOutput memory) {
+        return _bondedOutput(BOND, SLASH_TIME);
+    }
+
+    /// @dev Key of a bond. Written independently of BitcoinOracle.fillCommitment & the production output hash.
+    function _commitment(
+        bytes32 orderId,
+        MandateOutput memory output
+    ) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(orderId, keccak256(RefEncodingLib.encodeMandateOutputMemory(output))));
+    }
+
+    function _assertBond(
+        bytes32 orderId,
+        MandateOutput memory output,
+        address poster,
+        BitcoinOracle.BondState state
+    ) internal view {
+        (address actualPoster, BitcoinOracle.BondState actualState) = bitcoinOracle.bonds(_commitment(orderId, output));
+        assertEq(actualPoster, poster, "poster");
+        assertEq(uint8(actualState), uint8(state), "state");
+    }
+
+    /// @notice Posts the bond of an output from POSTER.
+    function _post(
+        bytes32 orderId,
+        MandateOutput memory output,
+        uint128 bondAmount
+    ) internal {
+        collateral.mint(POSTER, bondAmount);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), bondAmount);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(orderId, output);
     }
 
     function _isAttested(
@@ -174,6 +344,11 @@ abstract contract BitcoinOracleTestBase is Test {
         return _rawTx(2, bytes.concat(_txOut(SATS_AMOUNT, _p2pkh()), _txOut(0, _tag(solver, orderId, output))));
     }
 
+    /// @dev What a wallet sends: the payment is the only output, there is no fill tag.
+    function _paymentTx() internal pure returns (bytes memory) {
+        return _rawTx(1, _txOut(SATS_AMOUNT, _p2pkh()));
+    }
+
     function _header(
         bytes32 previousBlock,
         bytes32 merkleRoot,
@@ -208,6 +383,10 @@ abstract contract BitcoinOracleTestBase is Test {
             rawTx: rawTx
         });
     }
+}
+
+abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
+    function _gasSnapshotName() internal pure virtual returns (string memory);
 
     // --- Verify --- //
 
@@ -465,8 +644,7 @@ abstract contract BitcoinOracleTestBase is Test {
     function test_revert_recipient_script_with_trailing_byte() external {
         MandateOutput memory output = _output();
         bytes memory paidScript = bytes.concat(_p2pkh(), hex"00");
-        bytes memory outputs =
-            bytes.concat(_txOut(SATS_AMOUNT, paidScript), _txOut(0, _tag(SOLVER, ORDER_ID, output)));
+        bytes memory outputs = bytes.concat(_txOut(SATS_AMOUNT, paidScript), _txOut(0, _tag(SOLVER, ORDER_ID, output)));
         BtcTxProof memory proof = _include(_rawTx(2, outputs));
 
         vm.expectRevert(abi.encodeWithSignature("ScriptMismatch(bytes,bytes)", _p2pkh(), paidScript));
@@ -504,14 +682,967 @@ abstract contract BitcoinOracleTestBase is Test {
         vm.expectPartialRevert(BlockHashMismatch.selector);
         bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
     }
+
+    // --- Payout --- //
+
+    /// forge-config: default.isolate = true
+    function test_verify_payout_gas() external {
+        MandateOutput memory output = _payoutOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotName(), "Payout"));
+    }
+
+    function test_verify_payout(
+        bytes32 orderId,
+        address payoutRecipient,
+        bool purchasable,
+        address caller
+    ) external {
+        vm.assume(payoutRecipient != address(0));
+        vm.assume(caller != address(this));
+        bytes32 solver = _id(payoutRecipient);
+        MandateOutput memory output = _output(0, _rawPayoutContext(solver, 0, purchasable ? 1 : 0, bytes32(0), 0));
+        // The payment is the only and thus last output of the transaction.
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectEmit();
+        emit OutputFilled(orderId, solver, BLOCK_TIME, output, SATS_AMOUNT);
+        vm.expectEmit();
+        emit OutputVerified(proof.txId);
+
+        // Anyone can submit the proof; the solver is the payout recipient.
+        vm.prank(caller);
+        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, proof, 0);
+
+        assertTrue(_isAttested(solver, orderId, BLOCK_TIME, output));
+        // The attestation belongs to output.oracle, the caller of hasAttested.
+        vm.prank(caller);
+        assertFalse(_isAttested(solver, orderId, BLOCK_TIME, output));
+        assertFalse(_isAttested(bytes32(uint256(solver) ^ 1), orderId, BLOCK_TIME, output));
+
+        // Proving twice is harmless.
+        bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(solver, orderId, BLOCK_TIME, output));
+    }
+
+    function test_verify_payout_with_previous_block_header() external {
+        MandateOutput memory output = _payoutOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectEmit();
+        emit OutputFilled(ORDER_ID, _id(PAYOUT_RECIPIENT), PREV_BLOCK_TIME, output, SATS_AMOUNT);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, PREV_BLOCK_TIME, output));
+        assertFalse(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+    }
+
+    function test_verify_payout_as_last_output() external {
+        MandateOutput memory output = _payoutOutput();
+        // Change first, payment last.
+        bytes memory outputs =
+            bytes.concat(_txOut(1, abi.encodePacked(hex"0014", PHASH)), _txOut(SATS_AMOUNT, _p2pkh()));
+        BtcTxProof memory proof = _include(_rawTx(2, outputs));
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 1);
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 1, _previousHeader());
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, PREV_BLOCK_TIME, output));
+
+        // The other output is not the payment and there is no third one.
+        vm.expectPartialRevert(bytes4(keccak256("ScriptMismatch(bytes,bytes)")));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectRevert(stdError.indexOOBError);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 2);
+    }
+
+    /// @dev Whatever follows the payment is not read: neither a valid tag for the output nor a malformed one.
+    function test_verify_payout_does_not_read_tag() external {
+        MandateOutput memory output = _payoutOutput();
+        bytes32 solver = _id(PAYOUT_RECIPIENT);
+
+        BtcTxProof memory proof = _include(_fillTx(SOLVER, ORDER_ID, output));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(solver, ORDER_ID, BLOCK_TIME, output));
+        assertFalse(_isAttested(SOLVER, ORDER_ID, BLOCK_TIME, output));
+
+        bytes32 otherOrderId = keccak256("otherOrderId");
+        proof = _include(_rawTx(2, bytes.concat(_txOut(SATS_AMOUNT, _p2pkh()), _txOut(0, hex"6a4c40"))));
+        bitcoinOracle.verify(otherOrderId, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(solver, otherOrderId, BLOCK_TIME, output));
+    }
+
+    /// @dev The documented limit of a payout output: 1 payment proves every order that names its script and amount.
+    /// Nothing records that a payment has been used.
+    function test_verify_payout_payment_proves_every_order_naming_it(
+        bytes32 otherOrderId,
+        address otherRecipient
+    ) external {
+        vm.assume(otherRecipient != address(0));
+        MandateOutput memory output = _payoutOutput();
+        MandateOutput memory otherOutput = _output(0, _rawPayoutContext(_id(otherRecipient), 0, 0, bytes32(0), 0));
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        bitcoinOracle.verify(otherOrderId, otherOutput, BLOCK_HEIGHT, proof, 0);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        assertTrue(_isAttested(_id(otherRecipient), otherOrderId, BLOCK_TIME, otherOutput));
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+    }
+
+    /// @dev A payment without a tag only fills payout outputs.
+    function test_revert_payment_without_tag_for_other_contexts() external {
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        MandateOutput memory output = _output(0, hex"00");
+        vm.expectRevert(stdError.indexOOBError);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        output = _output(0, _exclusiveContext(_id(PAYOUT_RECIPIENT), 0));
+        vm.expectRevert(stdError.indexOOBError);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    function test_revert_payout_bad_amount(
+        uint64 amount
+    ) external {
+        vm.assume(amount != SATS_AMOUNT);
+        MandateOutput memory output = _payoutOutput();
+        output.amount = amount;
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectRevert(BitcoinOracle.BadAmount.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    function test_revert_payout_amount_off_by_one() external {
+        MandateOutput memory output = _payoutOutput();
+
+        BtcTxProof memory proof = _include(_rawTx(1, _txOut(SATS_AMOUNT + 1, _p2pkh())));
+        vm.expectRevert(BitcoinOracle.BadAmount.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectRevert(BitcoinOracle.BadAmount.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+
+        proof = _include(_rawTx(1, _txOut(SATS_AMOUNT - 1, _p2pkh())));
+        vm.expectRevert(BitcoinOracle.BadAmount.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectRevert(BitcoinOracle.BadAmount.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+
+        assertFalse(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        assertFalse(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, PREV_BLOCK_TIME, output));
+    }
+
+    function test_revert_payout_wrong_script() external {
+        MandateOutput memory output = _payoutOutput();
+
+        // A script that extends the recipient script.
+        bytes memory paidScript = bytes.concat(_p2pkh(), hex"00");
+        BtcTxProof memory proof = _include(_rawTx(1, _txOut(SATS_AMOUNT, paidScript)));
+        vm.expectRevert(abi.encodeWithSignature("ScriptMismatch(bytes,bytes)", _p2pkh(), paidScript));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        // Same hash, another address type than the P2PKH that was paid.
+        output.token = bytes32(bytes.concat(BITCOIN_AS_TOKEN, bytes1(0), P2WPKH));
+        proof = _include(_paymentTx());
+        vm.expectRevert(
+            abi.encodeWithSignature("ScriptMismatch(bytes,bytes)", abi.encodePacked(hex"0014", PHASH), _p2pkh())
+        );
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        // Another recipient.
+        output = _payoutOutput();
+        output.recipient = bytes32(bytes20(uint160(PHASH) + 1));
+        vm.expectPartialRevert(bytes4(keccak256("ScriptMismatch(bytes,bytes)")));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        output = _payoutOutput();
+        output.token = bytes32(uint256(output.token) | (1 << 255));
+        vm.expectRevert(BitcoinOracle.BadTokenFormat.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    function test_revert_payout_too_few_confirmations() external {
+        MandateOutput memory output = _payoutOutput();
+        output.token = bytes32(bytes.concat(BITCOIN_AS_TOKEN, bytes1(0x03), P2PKH));
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        _setTip(BLOCK_HEIGHT + 1);
+        vm.expectRevert(abi.encodeWithSelector(TooFewConfirmations.selector, 2, 3));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectRevert(abi.encodeWithSelector(TooFewConfirmations.selector, 2, 3));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+
+        _setTip(BLOCK_HEIGHT + 2);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+    }
+
+    function test_revert_payout_light_client() external {
+        MandateOutput memory output = _payoutOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectRevert(abi.encodeWithSelector(NoBlock.selector, BLOCK_HEIGHT, BLOCK_HEIGHT + 1));
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT + 1, proof, 0);
+
+        // The light client follows a chain that does not hold the block.
+        _setBlockHash(BLOCK_HEIGHT, keccak256("otherBlock"));
+        vm.expectPartialRevert(BlockHashMismatch.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    /// @dev The payment has to be the transaction that the block holds. A rejected proof leaves the bond untouched.
+    function test_revert_payout_invalid_inclusion() external {
+        MandateOutput memory output = _bondedOutput();
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+        // The block holds a transaction that pays somebody else.
+        BtcTxProof memory proof = _include(_rawTx(1, _txOut(SATS_AMOUNT, abi.encodePacked(hex"0014", PHASH))));
+        bytes memory payment = _paymentTx();
+
+        // The payment under the id of the included transaction.
+        proof.rawTx = payment;
+        vm.expectPartialRevert(TxIDMismatch.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        // The payment under its own id, which the block does not hold.
+        proof.txId = _reverse(_doubleSha(payment));
+        vm.expectPartialRevert(TxMerkleRootMismatch.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectPartialRevert(TxMerkleRootMismatch.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+
+        assertFalse(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        assertFalse(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, PREV_BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Bonded);
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+    }
+
+    function test_revert_payout_wrong_chain() external {
+        MandateOutput memory output = _bondedOutput();
+        output.chainId = block.chainid + 1;
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectPartialRevert(OutputVerificationLib.WrongChain.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectPartialRevert(OutputVerificationLib.WrongChain.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+    }
+
+    function test_revert_payout_wrong_settler() external {
+        MandateOutput memory output = _bondedOutput();
+        output.settler = bytes32(uint256(output.settler) + 1);
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectPartialRevert(OutputVerificationLib.WrongOutputSettler.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectPartialRevert(OutputVerificationLib.WrongOutputSettler.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+    }
+
+    function test_revert_payout_callback() external {
+        MandateOutput memory output = _bondedOutput();
+        output.callbackData = hex"01";
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectRevert(BitcoinOracle.CallbackNotSupported.selector);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectRevert(BitcoinOracle.CallbackNotSupported.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+    }
+
+    /// @dev A context that is not canonical is rejected by both proofs, by bond and by slash.
+    function _assertPayoutContextRejected(
+        bytes memory context,
+        bytes memory revertData
+    ) internal {
+        MandateOutput memory output = _output(0, context);
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.expectRevert(revertData);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.expectRevert(revertData);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+        vm.expectRevert(revertData);
+        bitcoinOracle.bond(ORDER_ID, output);
+        vm.expectRevert(revertData);
+        bitcoinOracle.slash(ORDER_ID, output);
+    }
+
+    function test_revert_payout_context_length() external {
+        bytes memory context = _rawPayoutContext(_id(PAYOUT_RECIPIENT), 0, 0, bytes32(0), 0);
+        bytes memory notPayoutContext = abi.encodeWithSelector(PayoutContextLib.NotPayoutContext.selector);
+
+        _assertPayoutContextRejected(bytes.concat(context, hex"00"), notPayoutContext);
+        _assertPayoutContextRejected(hex"b1", notPayoutContext);
+        assembly ("memory-safe") {
+            mstore(context, 85)
+        }
+        _assertPayoutContextRejected(context, notPayoutContext);
+    }
+
+    function test_revert_payout_context_recipient(
+        uint96 dirt
+    ) external {
+        vm.assume(dirt != 0);
+        _assertPayoutContextRejected(
+            _rawPayoutContext(bytes32(0), 0, 0, bytes32(0), 0),
+            abi.encodeWithSelector(PayoutContextLib.InvalidPayoutAddress.selector, bytes32(0))
+        );
+        bytes32 dirty = bytes32((uint256(dirt) << 160) | uint256(_id(PAYOUT_RECIPIENT)));
+        _assertPayoutContextRejected(
+            _rawPayoutContext(dirty, BOND, 0, _id(BENEFICIARY), SLASH_TIME),
+            abi.encodeWithSelector(PayoutContextLib.InvalidPayoutAddress.selector, dirty)
+        );
+    }
+
+    function test_revert_payout_context_flags(
+        uint8 flags
+    ) external {
+        vm.assume(flags > 1);
+        _assertPayoutContextRejected(
+            _rawPayoutContext(_id(PAYOUT_RECIPIENT), BOND, flags, _id(BENEFICIARY), SLASH_TIME),
+            abi.encodeWithSelector(PayoutContextLib.UnknownPayoutFlags.selector, flags)
+        );
+    }
+
+    function test_revert_payout_context_bond_terms(
+        uint96 dirt
+    ) external {
+        vm.assume(dirt != 0);
+        bytes32 recipient = _id(PAYOUT_RECIPIENT);
+        bytes memory invalidBondTerms = abi.encodeWithSelector(PayoutContextLib.InvalidBondTerms.selector);
+
+        // Terms without a bond.
+        _assertPayoutContextRejected(_rawPayoutContext(recipient, 0, 0, _id(BENEFICIARY), 0), invalidBondTerms);
+        _assertPayoutContextRejected(_rawPayoutContext(recipient, 0, 0, bytes32(0), SLASH_TIME), invalidBondTerms);
+
+        // A bond without terms.
+        _assertPayoutContextRejected(_rawPayoutContext(recipient, BOND, 0, _id(BENEFICIARY), 0), invalidBondTerms);
+        _assertPayoutContextRejected(
+            _rawPayoutContext(recipient, BOND, 0, bytes32(0), SLASH_TIME),
+            abi.encodeWithSelector(PayoutContextLib.InvalidPayoutAddress.selector, bytes32(0))
+        );
+        bytes32 dirty = bytes32((uint256(dirt) << 160) | uint256(_id(BENEFICIARY)));
+        _assertPayoutContextRejected(
+            _rawPayoutContext(recipient, BOND, 0, dirty, SLASH_TIME),
+            abi.encodeWithSelector(PayoutContextLib.InvalidPayoutAddress.selector, dirty)
+        );
+    }
+
+    // --- Bond --- //
+
+    function test_bond() external {
+        MandateOutput memory output = _bondedOutput();
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+
+        // The last second a bond can be posted.
+        vm.warp(SLASH_TIME - 1);
+        vm.expectEmit();
+        emit BitcoinOracle.BondPosted(ORDER_ID, _commitment(ORDER_ID, output), POSTER, BOND);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Bonded);
+        assertEq(bitcoinOracle.fillCommitment(ORDER_ID, output), _commitment(ORDER_ID, output));
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+        assertEq(collateral.balanceOf(POSTER), 0);
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), 0);
+    }
+
+    function test_bond_proven_in_time() external {
+        MandateOutput memory output = _bondedOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+
+        // The last second the proof releases the bond.
+        vm.warp(SLASH_TIME);
+        vm.expectEmit();
+        emit BitcoinOracle.BondReleased(ORDER_ID, _commitment(ORDER_ID, output), POSTER, BOND);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Proven);
+        assertEq(bitcoinOracle.credits(POSTER), BOND);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), 0);
+        // No token leaves the oracle inside verify.
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+
+        // The bond cannot be slashed once proven.
+        vm.warp(SLASH_TIME + 1);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.Proven));
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        vm.expectEmit();
+        emit BitcoinOracle.CreditWithdrawn(POSTER, BOND);
+        vm.prank(POSTER);
+        bitcoinOracle.withdraw();
+
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+        assertEq(collateral.balanceOf(POSTER), BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
+
+        vm.expectRevert(BitcoinOracle.NoCredit.selector);
+        vm.prank(POSTER);
+        bitcoinOracle.withdraw();
+    }
+
+    function test_bond_slash() external {
+        MandateOutput memory output = _bondedOutput();
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+
+        vm.warp(SLASH_TIME);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.NotSlashable.selector, SLASH_TIME));
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        vm.warp(SLASH_TIME + 1);
+        vm.expectEmit();
+        emit BitcoinOracle.BondSlashed(ORDER_ID, _commitment(ORDER_ID, output), BENEFICIARY, BOND);
+        // Anyone can slash.
+        vm.prank(makeAddr("caller"));
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Slashed);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), BOND);
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+        // No token leaves the oracle inside slash.
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.Slashed)
+        );
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        vm.expectRevert(BitcoinOracle.NoCredit.selector);
+        vm.prank(POSTER);
+        bitcoinOracle.withdraw();
+
+        vm.prank(BENEFICIARY);
+        bitcoinOracle.withdraw();
+        assertEq(collateral.balanceOf(BENEFICIARY), BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
+    }
+
+    /// @dev A late proof slashes by itself and still attests.
+    function test_bond_proven_late_is_slashed() external {
+        MandateOutput memory output = _bondedOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+
+        vm.warp(SLASH_TIME + 1);
+        vm.expectEmit();
+        emit BitcoinOracle.BondSlashed(ORDER_ID, _commitment(ORDER_ID, output), BENEFICIARY, BOND);
+        vm.expectEmit();
+        emit OutputFilled(ORDER_ID, _id(PAYOUT_RECIPIENT), BLOCK_TIME, output, SATS_AMOUNT);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Slashed);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), BOND);
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.Slashed)
+        );
+        bitcoinOracle.slash(ORDER_ID, output);
+    }
+
+    function test_bond_slashed_can_still_be_proven() external {
+        MandateOutput memory output = _bondedOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+        vm.warp(SLASH_TIME + 1);
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, PREV_BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Slashed);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), BOND);
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+        assertEq(bitcoinOracle.credits(PAYOUT_RECIPIENT), 0);
+    }
+
+    /// @dev Each bond is credited once, however often and through whichever overload the output is proven.
+    function test_bond_credited_once() external {
+        MandateOutput memory output = _bondedOutput();
+        MandateOutput memory lateOutput = _bondedOutput(BOND, SLASH_TIME - 1 hours);
+        BtcTxProof memory proof = _include(_paymentTx());
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+        _post(ORDER_ID, lateOutput, BOND);
+
+        for (uint256 time = SLASH_TIME - 1; time <= SLASH_TIME + 1; ++time) {
+            vm.warp(time);
+            bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+            bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0, _previousHeader());
+            bitcoinOracle.verify(ORDER_ID, lateOutput, BLOCK_HEIGHT, proof, 0);
+            bitcoinOracle.verify(ORDER_ID, lateOutput, BLOCK_HEIGHT, proof, 0, _previousHeader());
+        }
+
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Proven);
+        _assertBond(ORDER_ID, lateOutput, POSTER, BitcoinOracle.BondState.Slashed);
+        assertEq(bitcoinOracle.credits(POSTER), BOND);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 2 * BOND);
+    }
+
+    /// @dev Bonds are kept per order and output, also when 1 payment proves several of them.
+    function test_bond_is_per_order_and_output() external {
+        MandateOutput memory output = _bondedOutput();
+        bytes32 otherOrderId = keccak256("otherOrderId");
+        BtcTxProof memory proof = _include(_paymentTx());
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+
+        bitcoinOracle.verify(otherOrderId, output, BLOCK_HEIGHT, proof, 0);
+
+        _assertBond(otherOrderId, output, address(0), BitcoinOracle.BondState.Proven);
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Bonded);
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+
+        vm.warp(SLASH_TIME + 1);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.Proven));
+        bitcoinOracle.slash(otherOrderId, output);
+        bitcoinOracle.slash(ORDER_ID, output);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), BOND);
+    }
+
+    /// @dev A proof in time closes the output: nobody can be made to bond an order that is complete.
+    function test_revert_bond_after_proof() external {
+        MandateOutput memory output = _bondedOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+
+        vm.warp(SLASH_TIME - 1 days);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.Proven);
+
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.Proven));
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), 0);
+        assertEq(bitcoinOracle.credits(address(0)), 0);
+        assertEq(collateral.balanceOf(POSTER), BOND);
+    }
+
+    /// @dev Without a bond a late proof leaves no state: the time alone stops a bond from being posted.
+    function test_revert_bond_after_late_proof() external {
+        MandateOutput memory output = _bondedOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.warp(SLASH_TIME + 1);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), 0);
+
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.SlashTimePassed.selector, SLASH_TIME));
+        bitcoinOracle.bond(ORDER_ID, output);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.None));
+        bitcoinOracle.slash(ORDER_ID, output);
+    }
+
+    function test_revert_bond_twice() external {
+        MandateOutput memory output = _bondedOutput();
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+
+        collateral.mint(address(this), BOND);
+        collateral.approve(address(bitcoinOracle), BOND);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.Bonded));
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Bonded);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+    }
+
+    function test_revert_bond_at_or_after_slash_time(
+        uint32 slashTime,
+        uint32 time
+    ) external {
+        slashTime = uint32(bound(slashTime, 1, type(uint32).max));
+        time = uint32(bound(time, slashTime, type(uint32).max));
+        MandateOutput memory output = _bondedOutput(BOND, slashTime);
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+
+        vm.warp(time);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.SlashTimePassed.selector, slashTime));
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        vm.warp(slashTime - 1);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Bonded);
+    }
+
+    function test_revert_bond_for_other_contexts() external {
+        collateral.mint(address(this), BOND);
+        collateral.approve(address(bitcoinOracle), BOND);
+
+        MandateOutput memory output = _output();
+        vm.expectRevert(PayoutContextLib.NotPayoutContext.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+        vm.expectRevert(PayoutContextLib.NotPayoutContext.selector);
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        output = _output(0, hex"00");
+        vm.expectRevert(PayoutContextLib.NotPayoutContext.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        output = _output(0, _exclusiveContext(SOLVER, SLASH_TIME));
+        vm.expectRevert(PayoutContextLib.NotPayoutContext.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+    }
+
+    /// @dev An output without a bond cannot be bonded or slashed and its proof touches no bond state: the attestation
+    /// is the only slot accessed.
+    function test_payout_without_bond_has_no_bond_state() external {
+        MandateOutput memory output = _payoutOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+        collateral.mint(address(this), BOND);
+        collateral.approve(address(bitcoinOracle), BOND);
+
+        vm.expectRevert(BitcoinOracle.ZeroBond.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        vm.record();
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(bitcoinOracle));
+        assertEq(writes.length, 1, "writes");
+        for (uint256 i; i < reads.length; ++i) {
+            assertEq(reads[i], writes[0], "reads");
+        }
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
+
+        vm.expectRevert(BitcoinOracle.ZeroBond.selector);
+        bitcoinOracle.bond(ORDER_ID, output);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.None));
+        bitcoinOracle.slash(ORDER_ID, output);
+    }
+
+    function test_revert_bond_fee_on_transfer_collateral() external {
+        MandateOutput memory output = _bondedOutput();
+        collateral.setFee(1);
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+
+        vm.warp(SLASH_TIME - 1 days);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondPayment.selector, BOND, BOND - 1));
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+        assertEq(collateral.balanceOf(POSTER), BOND);
+    }
+
+    function test_revert_bond_without_allowance_or_balance() external {
+        MandateOutput memory output = _bondedOutput();
+        vm.warp(SLASH_TIME - 1 days);
+
+        vm.expectRevert(stdError.arithmeticError);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+        vm.expectRevert(stdError.arithmeticError);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+    }
+
+    function test_revert_withdraw_without_credit(
+        address caller
+    ) external {
+        MandateOutput memory output = _bondedOutput();
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+
+        // A posted bond is not a credit.
+        vm.expectRevert(BitcoinOracle.NoCredit.selector);
+        vm.prank(caller);
+        bitcoinOracle.withdraw();
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+    }
+
+    /// @dev Credits are pulled: a token that cannot be transferred stops neither a proof nor a slash.
+    function test_frozen_collateral_does_not_block_verify_or_slash() external {
+        MandateOutput memory output = _bondedOutput();
+        bytes32 otherOrderId = keccak256("otherOrderId");
+        BtcTxProof memory proof = _include(_paymentTx());
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+        _post(otherOrderId, output, BOND);
+        collateral.setFrozen(true);
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Proven);
+        assertEq(bitcoinOracle.credits(POSTER), BOND);
+
+        vm.warp(SLASH_TIME + 1);
+        bitcoinOracle.slash(otherOrderId, output);
+        _assertBond(otherOrderId, output, POSTER, BitcoinOracle.BondState.Slashed);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), BOND);
+
+        // A late proof slashes without a transfer as well.
+        bytes32 lateOrderId = keccak256("lateOrderId");
+        MandateOutput memory lateOutput = _bondedOutput(BOND, SLASH_TIME + 1 days);
+        collateral.setFrozen(false);
+        _post(lateOrderId, lateOutput, BOND);
+        collateral.setFrozen(true);
+        vm.warp(SLASH_TIME + 1 days + 1);
+        bitcoinOracle.verify(lateOrderId, lateOutput, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), lateOrderId, BLOCK_TIME, lateOutput));
+        assertEq(bitcoinOracle.credits(BENEFICIARY), 2 * BOND);
+
+        // The credit survives a failed withdrawal.
+        vm.expectRevert("frozen");
+        vm.prank(POSTER);
+        bitcoinOracle.withdraw();
+        assertEq(bitcoinOracle.credits(POSTER), BOND);
+
+        collateral.setFrozen(false);
+        vm.prank(POSTER);
+        bitcoinOracle.withdraw();
+        vm.prank(BENEFICIARY);
+        bitcoinOracle.withdraw();
+        assertEq(collateral.balanceOf(POSTER), BOND);
+        assertEq(collateral.balanceOf(BENEFICIARY), 2 * BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
+    }
+
+    /// @dev Without a collateral token no bond can be posted. Outputs that set one are proven as usual.
+    function test_no_collateral_token() external {
+        bitcoinOracle = _deploy(address(0));
+        assertEq(bitcoinOracle.COLLATERAL_TOKEN(), address(0));
+        MandateOutput memory output = _bondedOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        vm.warp(SLASH_TIME - 1 days);
+        vm.expectRevert(BitcoinOracle.NoCollateralToken.selector);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+
+        vm.warp(SLASH_TIME + 1);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondState.selector, BitcoinOracle.BondState.None));
+        bitcoinOracle.slash(ORDER_ID, output);
+        vm.expectRevert(BitcoinOracle.NoCredit.selector);
+        bitcoinOracle.withdraw();
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, address(0), BitcoinOracle.BondState.None);
+
+        MandateOutput memory inTimeOutput = _bondedOutput(BOND, SLASH_TIME + 1);
+        bitcoinOracle.verify(ORDER_ID, inTimeOutput, BLOCK_HEIGHT, proof, 0);
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, inTimeOutput));
+        _assertBond(ORDER_ID, inTimeOutput, address(0), BitcoinOracle.BondState.Proven);
+    }
+
+    function test_constructor() external {
+        assertEq(bitcoinOracle.COLLATERAL_TOKEN(), address(collateral));
+        assertTrue(bitcoinOracle.LIGHT_CLIENT() != address(0));
+        assertTrue(bitcoinOracle.LIGHT_CLIENT() != _deploy(address(collateral)).LIGHT_CLIENT());
+    }
+
+    /// @dev withdraw debits before it transfers: a credited token that calls back while it is paid is paid once, and
+    /// the bond of another order stays in the oracle.
+    function test_withdraw_reentrancy() external {
+        MandateOutput memory output =
+            _output(0, _rawPayoutContext(_id(PAYOUT_RECIPIENT), BOND, 0, _id(address(collateral)), SLASH_TIME));
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+        _post(keccak256("otherOrderId"), output, BOND);
+        vm.warp(SLASH_TIME + 1);
+        bitcoinOracle.slash(ORDER_ID, output);
+        assertEq(bitcoinOracle.credits(address(collateral)), BOND);
+
+        // The token withdraws when it is next moved, and again while the oracle pays it.
+        collateral.setHook(address(bitcoinOracle), abi.encodeCall(BitcoinOracle.withdraw, ()), 2);
+        collateral.transfer(address(this), 0);
+
+        assertEq(collateral.hookSuccesses(), 1);
+        assertEq(collateral.hookFailures(), 1);
+        assertEq(bitcoinOracle.credits(address(collateral)), 0);
+        assertEq(collateral.balanceOf(address(collateral)), BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+    }
+
+    /// @dev A bond only counts if the oracle holds exactly that much more afterwards: collateral cannot be withdrawn
+    /// from inside the transfer that posts it.
+    function test_revert_bond_reentrancy() external {
+        MandateOutput memory output =
+            _output(0, _rawPayoutContext(_id(PAYOUT_RECIPIENT), BOND, 0, _id(address(collateral)), SLASH_TIME));
+        vm.warp(SLASH_TIME - 1 days);
+        _post(ORDER_ID, output, BOND);
+        vm.warp(SLASH_TIME + 1);
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        bytes32 otherOrderId = keccak256("otherOrderId");
+        MandateOutput memory otherOutput = _bondedOutput(BOND, SLASH_TIME + 1 days);
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+        collateral.setHook(address(bitcoinOracle), abi.encodeCall(BitcoinOracle.withdraw, ()), 1);
+
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.InvalidBondPayment.selector, 2 * BOND, BOND));
+        vm.prank(POSTER);
+        bitcoinOracle.bond(otherOrderId, otherOutput);
+
+        _assertBond(otherOrderId, otherOutput, address(0), BitcoinOracle.BondState.None);
+        assertEq(bitcoinOracle.credits(address(collateral)), BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+    }
+
+    /// @dev A token that calls out while the bond is pulled can have the output proven before bond returns. The bond
+    /// is released as any other and stays backed by the transfer that completes.
+    function test_bond_proven_from_inside_transfer() external {
+        MandateOutput memory output = _bondedOutput();
+        BtcTxProof memory proof = _include(_paymentTx());
+        bytes4 verifySelector = bytes4(
+            keccak256(
+                "verify(bytes32,(bytes32,bytes32,uint256,bytes32,uint256,bytes32,bytes,bytes),uint256,(bytes,bytes32,uint256,bytes,bytes),uint256)"
+            )
+        );
+        collateral.setHook(
+            address(bitcoinOracle),
+            abi.encodeWithSelector(verifySelector, ORDER_ID, output, BLOCK_HEIGHT, proof, uint256(0)),
+            1
+        );
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+
+        vm.warp(SLASH_TIME - 1 days);
+        vm.expectEmit();
+        emit BitcoinOracle.BondPosted(ORDER_ID, _commitment(ORDER_ID, output), POSTER, BOND);
+        vm.expectEmit();
+        emit BitcoinOracle.BondReleased(ORDER_ID, _commitment(ORDER_ID, output), POSTER, BOND);
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+
+        assertEq(collateral.hookSuccesses(), 1);
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(ORDER_ID, output, POSTER, BitcoinOracle.BondState.Proven);
+        assertEq(bitcoinOracle.credits(POSTER), BOND);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), BOND);
+    }
+
+    /// @dev The bond is settled by the time of the proof alone, whether or not it was posted, and later proofs change
+    /// nothing.
+    function test_bond_settlement_by_time(
+        uint128 bondAmount,
+        uint32 slashTime,
+        int8 offset,
+        bool posted
+    ) external {
+        bondAmount = uint128(bound(bondAmount, 1, type(uint128).max));
+        slashTime = uint32(bound(slashTime, 1000, type(uint32).max - 1000));
+        uint256 proofTime = uint256(int256(uint256(slashTime)) + offset);
+        bool inTime = proofTime <= slashTime;
+        MandateOutput memory output = _bondedOutput(bondAmount, slashTime);
+        BtcTxProof memory proof = _include(_paymentTx());
+
+        if (posted) {
+            vm.warp(inTime ? proofTime - 1 : slashTime - 1);
+            _post(ORDER_ID, output, bondAmount);
+        }
+        vm.warp(proofTime);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.warp(proofTime + 300);
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+        _assertBond(
+            ORDER_ID,
+            output,
+            posted ? POSTER : address(0),
+            inTime
+                ? BitcoinOracle.BondState.Proven
+                : posted ? BitcoinOracle.BondState.Slashed : BitcoinOracle.BondState.None
+        );
+        assertEq(bitcoinOracle.credits(POSTER), posted && inTime ? bondAmount : 0);
+        assertEq(bitcoinOracle.credits(BENEFICIARY), posted && !inTime ? bondAmount : 0);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), posted ? bondAmount : 0);
+
+        if (posted) {
+            vm.prank(inTime ? POSTER : BENEFICIARY);
+            bitcoinOracle.withdraw();
+            assertEq(collateral.balanceOf(inTime ? POSTER : BENEFICIARY), bondAmount);
+            assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
+        }
+    }
+
+    function test_bond_slash_by_time(
+        uint128 bondAmount,
+        uint32 slashTime,
+        int8 offset
+    ) external {
+        bondAmount = uint128(bound(bondAmount, 1, type(uint128).max));
+        slashTime = uint32(bound(slashTime, 1000, type(uint32).max - 1000));
+        uint256 time = uint256(int256(uint256(slashTime)) + offset);
+        MandateOutput memory output = _bondedOutput(bondAmount, slashTime);
+
+        vm.warp(time < slashTime ? time : slashTime - 1);
+        _post(ORDER_ID, output, bondAmount);
+
+        vm.warp(time);
+        if (time <= slashTime) vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.NotSlashable.selector, slashTime));
+        bitcoinOracle.slash(ORDER_ID, output);
+
+        _assertBond(
+            ORDER_ID,
+            output,
+            POSTER,
+            time <= slashTime ? BitcoinOracle.BondState.Bonded : BitcoinOracle.BondState.Slashed
+        );
+        assertEq(bitcoinOracle.credits(BENEFICIARY), time <= slashTime ? 0 : bondAmount);
+        assertEq(bitcoinOracle.credits(POSTER), 0);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), bondAmount);
+    }
 }
 
 contract BitcoinOracleTest is BitcoinOracleTestBase {
     PrismMock prism;
 
-    function _deploy() internal override returns (BitcoinOracle) {
+    function _deploy(
+        address collateralToken
+    ) internal override returns (BitcoinOracle) {
         prism = new PrismMock();
-        return new BitcoinOracle(address(prism));
+        return new BitcoinOracle(address(prism), collateralToken);
     }
 
     function _setTip(
