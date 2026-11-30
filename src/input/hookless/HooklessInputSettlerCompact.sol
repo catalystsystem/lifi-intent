@@ -52,14 +52,16 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
     error AlreadyClaimed();
     /// @dev Finalisation cannot make a call.
     error CallNotSupported();
+    /// @dev Nothing can be called on Bitcoin: the output cannot carry callback data.
+    error CallbackNotSupported();
     /// @dev The inputs can only be sent to the owner of the order.
-    error DestinationNotOwner(bytes32 orderOwner);
+    error DestinationNotOrderOwner(bytes32 orderOwner, bytes32 destination);
     /// @dev Native token is not supported.
     error NativeTokenNotSupported();
     /// @dev The order does not have exactly one input.
-    error NotSingleInput();
+    error NotSingleInput(uint256 numInputs);
     /// @dev The order does not have exactly one output.
-    error NotSingleOutput();
+    error NotSingleOutput(uint256 numOutputs);
     /// @dev The user cannot be the settler.
     error UserCannotBeSettler();
     /// @dev The token could not be withdrawn to the owner. Only the owner can accept the resource lock instead.
@@ -115,8 +117,9 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
     function _validateOrder(
         StandardOrder calldata order
     ) internal view returns (bytes32 payoutRecipient, bool purchasable) {
-        if (order.inputs.length != 1) revert NotSingleInput();
-        if (order.outputs.length != 1) revert NotSingleOutput();
+        if (order.inputs.length != 1) revert NotSingleInput(order.inputs.length);
+        if (order.outputs.length != 1) revert NotSingleOutput(order.outputs.length);
+        if (order.outputs[0].callbackData.length != 0) revert CallbackNotSupported();
         if (order.inputs[0][0].fromIdentifier() == address(0)) revert NativeTokenNotSupported();
         // The Compact skips signature checks for msg.sender. Ensure no accidental intents are issued.
         if (order.user == address(this)) revert UserCannotBeSettler();
@@ -153,7 +156,7 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
 
         bytes32 orderId = StandardOrderType.orderIdentifier(order);
         bytes32 orderOwner = _orderOwner(orderId, payoutRecipient);
-        if (destination != orderOwner) revert DestinationNotOwner(orderOwner);
+        if (destination != orderOwner) revert DestinationNotOrderOwner(orderOwner, destination);
 
         _validateFills(order.fillDeadline, order.inputOracle, order.outputs, orderId, solveParams);
 

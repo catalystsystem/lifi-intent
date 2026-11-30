@@ -130,7 +130,11 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         StandardOrder memory order = _order(false);
         bytes memory signatures = _signatures(order);
 
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOwner.selector, recipientId));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, recipientId, destination
+            )
+        );
         hookless.finalise(order, signatures, _solveParams(NOW), destination, hex"");
     }
 
@@ -139,7 +143,13 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         StandardOrder memory order = _order(false);
         bytes memory signatures = _signatures(order);
 
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOwner.selector, recipientId));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HooklessInputSettlerCompact.DestinationNotOrderOwner.selector,
+                recipientId,
+                _withLockTag(alwaysOkAllocatorLockTag, recipient)
+            )
+        );
         hookless.finalise(
             order, signatures, _solveParams(NOW), _withLockTag(alwaysOkAllocatorLockTag, recipient), hex""
         );
@@ -277,12 +287,21 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         uint256[2] memory input = order.inputs[0];
 
         order.inputs = new uint256[2][](0);
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleInput.selector));
+        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleInput.selector, 0));
 
         order.inputs = new uint256[2][](2);
         order.inputs[0] = input;
         order.inputs[1] = input;
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleInput.selector));
+        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleInput.selector, 2));
+    }
+
+    function test_revert_callback_data(
+        bytes calldata callbackData
+    ) external {
+        vm.assume(callbackData.length != 0);
+        StandardOrder memory order = _order(true);
+        order.outputs[0].callbackData = callbackData;
+        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.CallbackNotSupported.selector));
     }
 
     function test_revert_not_single_output() external {
@@ -290,12 +309,12 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         MandateOutput memory output = order.outputs[0];
 
         order.outputs = new MandateOutput[](0);
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleOutput.selector));
+        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleOutput.selector, 0));
 
         order.outputs = new MandateOutput[](2);
         order.outputs[0] = output;
         order.outputs[1] = output;
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleOutput.selector));
+        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleOutput.selector, 2));
     }
 
     function test_revert_native_token(
@@ -376,7 +395,9 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         assertEq(uint8(hookless.orderStatus(orderId)), uint8(IHooklessInputSettlerCompact.OrderStatus.None));
 
         // The recipient no longer owns the order.
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOwner.selector, buyerId));
+        vm.expectRevert(
+            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, buyerId, recipientId)
+        );
         _finalise(order, recipientId);
 
         vm.expectEmit(address(hookless));
@@ -398,7 +419,9 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         _purchase(order, purchaser);
 
         // The destination is the purchaser including its lock tag.
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOwner.selector, purchaser));
+        vm.expectRevert(
+            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, purchaser, buyerId)
+        );
         _finalise(order, buyerId);
 
         _finalise(order, purchaser);
@@ -789,7 +812,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         assertFalse(hookToken.hookSuccess());
         assertEq(
             hookToken.hookReturnData(),
-            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOwner.selector, buyerId)
+            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, buyerId, recipientId)
         );
         assertEq(hookToken.balanceOf(recipient), PAID);
         assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), AMOUNT);
