@@ -38,9 +38,14 @@ import { UnsignedPurchase } from "./UnsignedPurchase.sol";
  * @dev There are no callbacks, no signed finalisation, no governance fee and no refund: an order that is not finalised
  * before it expires leaves the lock with the sponsor.
  *
+ * An owner without a lock tag is paid the underlying token. The Compact does not revert if that withdrawal fails, be
+ * it because the token refuses the owner or because the caller supplied too little gas: it transfers the resource lock
+ * to the owner instead. Only the owner can finalise an order that way, for anyone else the finalisation reverts.
+ *
  * The owner of the contract can only schedule the purchase fee, see UnsignedPurchase.
  */
 contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHooklessInputSettlerCompact {
+    using LibAddress for bytes32;
     using LibAddress for uint256;
 
     /// @dev The order has already been claimed.
@@ -57,6 +62,8 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
     error NotSingleOutput();
     /// @dev The user cannot be the settler.
     error UserCannotBeSettler();
+    /// @dev The token could not be withdrawn to the owner. Only the owner can accept the resource lock instead.
+    error WithdrawalFailed();
 
     /// @dev Typehash of the claim The Compact derives for a batch claim with the Mandate witness. It is built from the
     /// same fragments and witness typestring The Compact hashes when the claim is made.
@@ -122,7 +129,9 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
     /**
      * @notice Finalises a proven order, claiming its resource lock to the owner of the order. Anyone can call this
      * function.
-     * @dev The Compact rejects the claim once the order has expired.
+     * @dev The Compact rejects the claim once the order has expired. If the owner has no lock tag and The Compact
+     * transfers it the resource lock because the token could not be withdrawn, the call reverts unless the caller is
+     * the owner.
      * @param order StandardOrder signed in conjunction with a Compact to form an order.
      * @param signatures A signature for the sponsor and the allocator. abi.encode(bytes(sponsorSignature),
      * bytes(allocatorData))
@@ -153,7 +162,22 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
         if (orderStatus[orderId] != OrderStatus.None) revert AlreadyClaimed();
         orderStatus[orderId] = OrderStatus.Claimed;
 
+        // Only the owner can accept the resource lock in place of the withdrawal it asked for.
+        address ownerAccount = orderOwner.fromIdentifier();
+        bool withdrawalRequired = uint256(orderOwner) >> 160 == 0 && msg.sender != ownerAccount;
+        uint256 lockId = order.inputs[0][0];
+        uint256 lockBalance = withdrawalRequired ? COMPACT.balanceOf(ownerAccount, lockId) : 0;
+
         _claim(order, BytesLib.toBytes(signatures, 0x00), BytesLib.toBytes(signatures, 0x20), orderOwner);
+
+        // A resource lock transferred to the owner raises its balance. For an owner that is the sponsor it leaves
+        // the balance unchanged, where a withdrawal lowers it.
+        if (withdrawalRequired) {
+            uint256 newLockBalance = COMPACT.balanceOf(ownerAccount, lockId);
+            if (ownerAccount == order.user ? newLockBalance >= lockBalance : newLockBalance > lockBalance) {
+                revert WithdrawalFailed();
+            }
+        }
 
         emit Finalised(orderId, solveParams[0].solver, destination);
     }

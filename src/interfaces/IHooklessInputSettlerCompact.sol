@@ -11,6 +11,15 @@ interface IHooklessInputSettlerCompact {
         Claimed
     }
 
+    /**
+     * @notice Finalises a proven order, claiming its resource lock to the owner of the order. Anyone can call this
+     * function.
+     * @dev If the owner has no lock tag and The Compact transfers it the resource lock because the token could not be
+     * withdrawn, the call reverts unless the caller is the owner.
+     * @param destination Has to be the owner of the order: its purchaser, or its payout recipient if it was not
+     * purchased.
+     * @param call Has to be empty.
+     */
     function finalise(
         StandardOrder calldata order,
         bytes calldata signatures,
@@ -19,6 +28,12 @@ interface IHooklessInputSettlerCompact {
         bytes calldata call
     ) external;
 
+    /**
+     * @notice Buys an order: the caller pays the payout recipient the order's input less the purchase fee and the
+     * purchaser becomes the owner of the order. Anyone can call this function.
+     * @param purchaser The new order owner. The leftmost 12 bytes are the lock tag the claim is paid under, 0
+     * withdraws the token.
+     */
     function purchaseOrder(
         StandardOrder calldata order,
         bytes calldata sponsorSignature,
