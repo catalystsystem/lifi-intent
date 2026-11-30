@@ -1241,11 +1241,12 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         other.nonce = 2;
         // The token can pay for whatever it calls.
         _fund(hookToken, address(hookToken), 2 * AMOUNT);
-        bytes[5] memory nested = [
+        bytes[6] memory nested = [
             abi.encodeCall(settler.open, (other)),
             abi.encodeCall(settler.openFor, (other, address(hookToken), hex"")),
             abi.encodeCall(settler.purchaseOrder, (order, address(hookToken).toIdentifier(), 0)),
             abi.encodeCall(IFinalise.finalise, (order, _solveParams(), recipientId)),
+            abi.encodeCall(IInputSettlerEscrow.finalise, (order, _solveParams(), recipientId, hex"")),
             abi.encodeCall(settler.refund, (order))
         ];
 

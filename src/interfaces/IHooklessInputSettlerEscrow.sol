@@ -37,7 +37,8 @@ interface IHooklessInputSettlerEscrow {
     ) external;
 
     /**
-     * @notice Finalises a proven order through the signature of the standard settler's `finalise`. Makes no call.
+     * @notice Finalises a proven order through the signature of the standard settler's `finalise`. There is no
+     * callback.
      * @param destination Has to be the order's owner: its purchaser, or else its payout recipient.
      * @param call Has to be empty.
      */
@@ -53,8 +54,8 @@ interface IHooklessInputSettlerEscrow {
     ) external;
 
     /**
-     * @notice Buys an order that allows it, at the same price for every caller at any time before it expires. The
-     * caller pays the order's payout recipient its input less the purchase fee and `purchaser` becomes its owner.
+     * @notice Buys an order that allows it, at any time before it expires and at the same price for every caller.
+     * The caller pays the order's payout recipient its input less the purchase fee and `purchaser` becomes its owner.
      */
     function purchaseOrder(
         StandardOrder calldata order,

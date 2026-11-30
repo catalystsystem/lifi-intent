@@ -24,31 +24,38 @@ import { UnsignedPurchase } from "./UnsignedPurchase.sol";
  * @title Hookless Input Settler using an explicit escrow.
  * @notice Escrows the single ERC-20 input of an order and pays it out once the order's output is proven filled. The
  * order names who is paid, so settling it needs no action from whoever filled the output. This is the difference to
- * InputSettlerEscrow, where the solver of the fill decides where the input goes:
+ * InputSettlerEscrow, where the solver that filled the output, or whoever it sold the order to, decides where the
+ * input goes:
  * - Anyone can finalise a proven order. The input goes to the order's owner: the payout recipient named in the
  * output's context, or the purchaser if the order was purchased.
- * - Anyone can purchase an order that allows it, at any time before it expires and at one price for everyone: the
- * input less the contract's purchase fee, paid to the payout recipient. The purchaser becomes the order's owner.
+ * - Anyone can purchase an order that allows it, at any time before it expires and at the same price for every
+ * buyer: the input less the contract's purchase fee, paid to the payout recipient. The purchaser becomes the order's
+ * owner.
  *
  * It fits orders whose output is filled by a party that cannot, or should not have to, sign or send a transaction on
- * this chain. `order.user` escrows the input and is refunded if the order expires without being finalised.
+ * this chain. The input is refunded to `order.user` if the order expires without being finalised.
  * @dev Accepts only orders with exactly one ERC-20 input and one output carrying a valid payout context, see
  * PayoutContextLib. The settler uses the payout recipient and the purchase flag of that context. Its other fields
- * belong to the output's oracle and are only checked for form. There is no signed finalisation, no refund before
- * expiry, no fee on the input and no native input.
+ * belong to the output's oracle and are only checked for form. There is no finalisation signed by the owner, no
+ * refund before expiry, no fee on the input and no native input.
  *
- * Hookless: the settler calls only the input token, Permit2 and the input oracle. It never calls the owner, the solver
- * or `order.user`, an order's output cannot carry callback data, and a finalisation carries no call.
+ * Hookless: the settler has no callbacks. An order's output cannot carry callback data and a finalisation carries no
+ * call. The only contracts the settler calls are the input token, Permit2 and the input oracle.
  *
  * Before relying on it, note that:
  * - The owner is paid by a plain token transfer, in a transaction and at a time it does not choose. Do not rely on a
  * call to the owner to account for the payment. `finalise` with a `call` argument exists only for callers of the
  * standard settler interface and reverts unless `call` is empty.
  * - The solver attested for the fill has no claim on the input. Only the owner is paid.
- * - A purchase costs the same before and after the output is proven. Once it is proven the purchaser carries no
- * risk, so expect a purchasable order to pay its payout recipient the input less the purchase fee rather than the
- * full input. The fee is set by the contract's owner within MAX_PURCHASE_FEE, see UnsignedPurchase.
- * - A purchaser of an order that is never proven is not repaid: the input is refunded to `order.user`.
+ * - The settler pays on the word of `order.inputOracle`. What counts as a fill, and whether the terms in the output's
+ * context are enforced, is up to that oracle.
+ * - The price of a purchase does not depend on whether the output has been proven. Once it is, a buyer can purchase
+ * and finalise in one transaction, so expect a purchasable order to pay its payout recipient the input less the
+ * purchase fee rather than the full input. The fee is set by the contract's owner within MAX_PURCHASE_FEE and
+ * applies to orders that are already open, see UnsignedPurchase.
+ * - A purchaser of an order that is not finalised is not repaid: the input is refunded to `order.user`.
+ * - An owner the token refuses to pay cannot be finalised to. The order is then refunded once it expires, although
+ * its output was filled.
  * - If an order has not been finalised before `order.expires`, anyone may call `::refund` to return the input to
  * `order.user`. Finalise is not blocked after expiry: the first of the two wins. MIN_PROOF_WINDOW is the least time
  * an order leaves between its fill deadline and that race.
@@ -70,7 +77,7 @@ contract HooklessInputSettlerEscrow is
     using LibAddress for bytes32;
     using LibAddress for uint256;
 
-    /// @dev `finalise` was given a call. The settler makes no calls on finalisation.
+    /// @dev `finalise` was given a call. Finalisation has no callback.
     error CallNotSupported();
     /// @dev The output carries callback data. Orders of this settler have no callbacks.
     error CallbackNotSupported();
@@ -310,7 +317,7 @@ contract HooklessInputSettlerEscrow is
     /**
      * @notice Finalises a proven order through the signature of the standard settler's `finalise`. Anyone can call
      * this function.
-     * @dev Makes no call: it is the function above for callers that pass a `call` argument.
+     * @dev It is the function above for callers that pass a `call` argument. There is no callback.
      * @param order StandardOrder description of the order.
      * @param solveParams Timestamp and attested solver of the fill of the order's output.
      * @param destination Has to be the order's owner: its purchaser, or else its payout recipient.
@@ -352,9 +359,9 @@ contract HooklessInputSettlerEscrow is
     /**
      * @notice Buys an order that allows it: the caller pays the order's payout recipient its input less the purchase
      * fee, and `purchaser` is paid the input once the order is finalised. Anyone can call this function.
-     * @dev The price is the same for every caller and at any time before the order expires, whether or not its
-     * output has been filled or proven. If the order is never proven it is refunded to `order.user` and the purchaser
-     * has no claim on anyone.
+     * @dev The price is the same for every caller and does not depend on whether the output has been filled or
+     * proven. It changes only with the contract's purchase fee. If the order is not finalised it is refunded to
+     * `order.user` and the purchaser has no claim on anyone.
      * @param order StandardOrder description of the order.
      * @param purchaser The new order owner. An address as an identifier: the leftmost 12 bytes have to be 0.
      * @param minFee Reverts if the purchase fee is lower.
