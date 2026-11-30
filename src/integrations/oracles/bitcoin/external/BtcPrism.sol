@@ -69,7 +69,8 @@ contract BtcPrism is IBtcPrism {
      *  @param _bits nBits of the anchor block's period, header byte order.
      *  @param _periodStartTime timestamp of the first block of the anchor block's period.
      *         Must be nonzero on mainnet, as must _blockTime when the anchor is the last
-     *         block of its period (height % 2016 == 2015).
+     *         block of its period (height % 2016 == 2015). Must equal _blockTime on mainnet
+     *         when the anchor is the first block of its period (height % 2016 == 0).
      */
     constructor(
         uint120 _blockHeight,
@@ -81,11 +82,15 @@ contract BtcPrism is IBtcPrism {
     ) {
         require(_blockHeight > 2016); // Is needed for unchecked math.
 
-        bool isPeriodEnd = _blockHeight % 2016 == 2015;
-        uint32 periodEndTime = isPeriodEnd ? uint32(_blockTime) : 0;
-        // Mainnet computes the next retarget from these timestamps. A zero one would
-        // make every honest retarget header fail, with no way to repair the anchor.
-        if (!_isTestnet && (_periodStartTime == 0 || (isPeriodEnd && periodEndTime == 0))) revert ZeroPeriodTime();
+        uint256 offset = _blockHeight % 2016;
+        uint32 periodEndTime = offset == 2015 ? uint32(_blockTime) : 0;
+        if (!_isTestnet) {
+            // Mainnet computes the next retarget from these timestamps. A wrong one would
+            // make every honest retarget header fail, with no way to repair the anchor.
+            if (_periodStartTime == 0 || (offset == 2015 && periodEndTime == 0)) revert ZeroPeriodTime();
+            // The first block of a period is its own period start.
+            if (offset == 0 && _periodStartTime != uint32(_blockTime)) revert PeriodStartTimeMismatch();
+        }
 
         blockHashes[_blockHeight % NUM_BLOCKS] = _blockHash;
         latestBlockHeight = _blockHeight;
@@ -136,6 +141,9 @@ contract BtcPrism is IBtcPrism {
             if (numHeaders * 80 != blockHeaders.length) revert WrongHeaderLength();
             if (numHeaders == 0) revert NoBlocksSubmitted();
             if (blockHeight <= latestBlockHeight - MAX_ALLOWED_REORG) revert TooDeepReorg();
+            // The parent must be a block we store at its own height. Above the tip, the ring
+            // buffer slot of height h still holds the hash of block h - NUM_BLOCKS.
+            if (blockHeight > latestBlockHeight + 1) revert SegmentAboveTip();
 
             // sanity check: the new chain must not end in a past difficulty period
             uint256 oldPeriod = latestBlockHeight / 2016;
@@ -162,14 +170,16 @@ contract BtcPrism is IBtcPrism {
 
             // verify and store each block
             bytes32 oldTip = getBlockHash(latestBlockHeight);
-            uint256 nReorg = latestBlockHeight - blockHeight;
+            // number of stored blocks that are replaced by a different block or erased
+            uint256 nReorg = 0;
             for (uint256 i = 0; i < numHeaders; ++i) {
                 // unchecked: This might overflow if numheaders = type(uint256).max - type(uint256).max/2016. But that
                 // is such a massive number
                 // that it is not going to overflow.
                 uint256 blockNum = blockHeight + i;
-                submitBlock(blockNum, blockHeaders[80 * i:80 * (i + 1)]); // unchecked: Overflows if blockHeaders.length
-                // == type(uint256).max.
+                bool changed = submitBlock(blockNum, blockHeaders[80 * i:80 * (i + 1)]); // unchecked: Overflows if
+                // blockHeaders.length == type(uint256).max.
+                if (changed && blockNum <= latestBlockHeight) ++nReorg;
             }
 
             // check that we have a new heaviest chain
@@ -187,6 +197,7 @@ contract BtcPrism is IBtcPrism {
                 // (in case we just accepted a shorter, heavier chain.)
                 for (uint256 i = newHeight + 1; i <= latestBlockHeight; ++i) {
                     blockHashes[i % NUM_BLOCKS] = 0;
+                    ++nReorg;
                 }
 
                 emit NewTotalDifficultySinceRetarget(newHeight, newWork, newDifficultyBits);
@@ -232,10 +243,13 @@ contract BtcPrism is IBtcPrism {
         }
     }
 
+    /**
+     * @return changed whether the hash stored in the block's slot changed.
+     */
     function submitBlock(
         uint256 blockHeight,
         bytes calldata blockHeader
-    ) private {
+    ) private returns (bool changed) {
         unchecked {
             require(blockHeight > 2016);
 
@@ -246,6 +260,7 @@ contract BtcPrism is IBtcPrism {
             // optimistically save the block hash
             // we'll revert if the header turns out to be invalid.
             // this is the most expensive line. 20,000 gas to use a new storage slot
+            changed = blockHashes[blockHeight % NUM_BLOCKS] != bytes32(blockHashNum);
             blockHashes[blockHeight % NUM_BLOCKS] = bytes32(blockHashNum);
 
             // verify previous hash

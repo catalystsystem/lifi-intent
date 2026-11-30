@@ -8,10 +8,12 @@ error NoParent();
 error HashAboveTarget();
 error WrongDifficultyBits();
 error ZeroPeriodTime(); // retarget from a period whose start or end time is zero
+error PeriodStartTimeMismatch(); // anchor is the first block of its period, with another start time
 error OldDifficultyPeriod();
 error InsufficientTotalDifficulty();
 error InsufficientChainLength();
 error TooDeepReorg();
+error SegmentAboveTip(); // segment starts above the block after the tip
 
 /**
  * @notice Tracks Bitcoin. Provides block hashes.
