@@ -165,7 +165,25 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
         if (orderStatus[orderId] != OrderStatus.None) revert AlreadyClaimed();
         orderStatus[orderId] = OrderStatus.Claimed;
 
-        // Only the owner can accept the resource lock in place of the withdrawal it asked for.
+        _claimToOwner(order, signatures, orderOwner);
+
+        emit Finalised(orderId, solveParams[0].solver, destination);
+    }
+
+    /**
+     * @notice Claims the resource lock of an order to its owner. Only the owner can accept the resource lock in place
+     * of the withdrawal it asked for.
+     * @param order The Standard Order.
+     * @param signatures A signature for the sponsor and the allocator. abi.encode(bytes(sponsorSignature),
+     * bytes(allocatorData))
+     * @param orderOwner Owner of the order. The leftmost 12 bytes are the lock tag the claim is paid under, 0
+     * withdraws the token.
+     */
+    function _claimToOwner(
+        StandardOrder calldata order,
+        bytes calldata signatures,
+        bytes32 orderOwner
+    ) internal {
         address ownerAccount = orderOwner.fromIdentifier();
         bool withdrawalRequired = uint256(orderOwner) >> 160 == 0 && msg.sender != ownerAccount;
         uint256 lockId = order.inputs[0][0];
@@ -181,8 +199,6 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
                 revert WithdrawalFailed();
             }
         }
-
-        emit Finalised(orderId, solveParams[0].solver, destination);
     }
 
     /**
