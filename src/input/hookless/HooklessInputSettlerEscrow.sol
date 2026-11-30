@@ -50,6 +50,8 @@ contract HooklessInputSettlerEscrow is
     using LibAddress for uint256;
 
     error CallNotSupported();
+    /// @dev Nothing can be called on Bitcoin: the output cannot carry callback data.
+    error CallbackNotSupported();
     error DestinationNotOrderOwner(bytes32 orderOwner, bytes32 destination);
     /// @dev A collection did not increase the escrow's balance by exactly the input amount.
     error InvalidBalanceDelta(uint256 expectedBalance, uint256 actualBalance);
@@ -166,6 +168,7 @@ contract HooklessInputSettlerEscrow is
         if (inputs.length != 1) revert NotSingleInput(inputs.length);
         MandateOutput[] calldata outputs = order.outputs;
         if (outputs.length != 1) revert NotSingleOutput(outputs.length);
+        if (outputs[0].callbackData.length != 0) revert CallbackNotSupported();
 
         // Dirty bits are part of the order identifier but not of what a sponsor signs for Permit2. Rejecting them
         // ensures a signed order has exactly 1 order identifier.

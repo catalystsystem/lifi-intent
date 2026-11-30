@@ -473,6 +473,15 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
 
     // --- Open: order validation --- //
 
+    function test_open_revert_callback_data(
+        bytes calldata callbackData
+    ) external {
+        vm.assume(callbackData.length != 0);
+        StandardOrder memory order = _order(AMOUNT, 0);
+        order.outputs[0].callbackData = callbackData;
+        _assertOpenReverts(order, abi.encodeWithSelector(HooklessInputSettlerEscrow.CallbackNotSupported.selector));
+    }
+
     function test_open_revert_two_outputs() external {
         StandardOrder memory order = _order(AMOUNT, 0);
         MandateOutput[] memory outputs = new MandateOutput[](2);
