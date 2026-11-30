@@ -56,7 +56,7 @@ contract BitcoinOracleTest is Test {
 
         token = new MockERC20("Mock ERC20", "MOCK", 18);
 
-        btcPrism = new BtcPrism(BLOCK_HEIGHT, BLOCK_HASH, BLOCK_TIME, EXPECTED_TARGET, false);
+        btcPrism = new BtcPrism(BLOCK_HEIGHT, BLOCK_HASH, BLOCK_TIME, BLOCK_BITS, PERIOD_START_STAND_IN, false);
 
         bitcoinOracle = new BitcoinOracleHarness(
             address(btcPrism), disputedOrderFeeDestination, address(token), uint64(multiplier)
