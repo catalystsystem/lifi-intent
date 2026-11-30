@@ -4,6 +4,8 @@ extend-ignore-re = [
     "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
     # Hex fixture whose `ba` suffix trips the spell-checker.
     "d4f8ba",
+    # Bitcoin transaction id prefix whose `ba` trips the spell-checker.
+    "0ba0835a",
 ]
 
 [default.extend-words]
