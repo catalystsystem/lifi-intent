@@ -14,6 +14,7 @@ fs_permissions = [
     { access = "read-write", path = "./script/polymer.json" },
     { access = "read", path = "./test/oracle/broadcaster/payloads/ethereum-sepolia" },
     { access = "read", path = "./test/oracle/bitcoin/vectors" },
+    { access = "read", path = "./test/oracle/bitcoin/headers" },
 ]
 
 [profile.default.symbolic]
