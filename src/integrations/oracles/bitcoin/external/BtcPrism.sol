@@ -66,7 +66,8 @@ contract BtcPrism is IBtcPrism {
      *          argument is necessary because the Bitcoin testnet does not
      *          respect the difficulty rules, so we disable block difficulty
      *          checks in order to track it.
-     *  @param _bits nBits of the anchor block's period, header byte order.
+     *  @param _bits nBits of the anchor block itself, header byte order. On mainnet this is also its period's. Must be
+     *         a valid target the anchor hash meets, as Bitcoin Core requires of every header.
      *  @param _periodStartTime timestamp of the first block of the anchor block's period.
      *         Must be nonzero on mainnet, as must _blockTime when the anchor is the last
      *         block of its period (height % 2016 == 2015). Must equal _blockTime on mainnet
@@ -81,6 +82,11 @@ contract BtcPrism is IBtcPrism {
         bool _isTestnet
     ) {
         require(_blockHeight > 2016); // Is needed for unchecked math.
+
+        {
+            uint256 target = getTarget(_bits);
+            if (target == 0 || uint256(_blockHash) > target) revert HashAboveTarget();
+        }
 
         uint256 offset = _blockHeight % 2016;
         uint32 periodEndTime = offset == 2015 ? uint32(_blockTime) : 0;
@@ -272,8 +278,9 @@ contract BtcPrism is IBtcPrism {
 
             // verify proof-of-work
             bytes4 bits = bytes4(blockHeader[72:76]);
+            // Bitcoin Core's CheckProofOfWork. getTarget is 0 for nBits Core rejects.
             uint256 target = getTarget(bits);
-            if (blockHashNum >= target) revert HashAboveTarget();
+            if (target == 0 || blockHashNum > target) revert HashAboveTarget();
 
             uint256 period = blockHeight / 2016;
             uint256 offset = blockHeight % 2016;
@@ -313,7 +320,11 @@ contract BtcPrism is IBtcPrism {
         // minimum
         if (timespan < 302400) timespan = 302400; // 2 weeks / 4
         if (timespan > 4838400) timespan = 4838400; // 2 weeks * 4
-        uint256 target = getTarget(lastBits) * timespan / 1209600;
+        // Core decodes the previous nBits without a range check and multiplies in wrapping 256-bit arithmetic.
+        uint256 target;
+        unchecked {
+            target = _setCompact(lastBits) * timespan / 1209600;
+        }
         if (target > POW_LIMIT) target = POW_LIMIT;
 
         // arith_uint256::GetCompact
@@ -329,18 +340,30 @@ contract BtcPrism is IBtcPrism {
         return bytes4(Endian.reverse32(uint32(mantissa | (size << 24))));
     }
 
+    /**
+     * @notice Bitcoin Core's DeriveTarget: decodes nBits (header byte order) as arith_uint256::SetCompact does and
+     *         returns 0 for a target Core rejects: negative, zero, overflowing or above powLimit.
+     */
     function getTarget(
         bytes32 bits
-    ) public pure returns (uint256) {
-        // Bitcoin represents difficulty using a custom floating-point big int
-        // representation. the "difficulty bits" consist of an 8-bit exponent
-        // and a 24-bit mantissa, which combine to generate a u256 target. the
-        // block hash must be below the target.
-        uint256 exp = uint8(bits[3]);
-        uint256 mantissa = uint8(bits[2]);
-        mantissa = (mantissa << 8) | uint8(bits[1]);
-        mantissa = (mantissa << 8) | uint8(bits[0]);
-        uint256 target = mantissa << (8 * (exp - 3));
-        return target;
+    ) public pure returns (uint256 target) {
+        target = _setCompact(bits);
+        // Negative or above powLimit. A shift that overflowed leaves 0 or a value of at least 2^240, so it is caught
+        // too.
+        if (bits[2] & 0x80 != 0 || target > POW_LIMIT) return 0;
+    }
+
+    /**
+     * @dev arith_uint256::SetCompact's value of nBits (header byte order): the sign bit is dropped and bits shifted
+     * past
+     *      256 are lost.
+     */
+    function _setCompact(
+        bytes32 bits
+    ) private pure returns (uint256) {
+        uint256 compact = Endian.reverse32(uint32(bytes4(bits)));
+        uint256 size = compact >> 24;
+        uint256 word = compact & 0x007fffff;
+        return size <= 3 ? word >> (8 * (3 - size)) : word << (8 * (size - 3));
     }
 }

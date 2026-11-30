@@ -129,6 +129,103 @@ contract BtcPrismTest is Test {
         assertEq(prism.getNextBits(hex"ab980b17", 0, 100000000), bytes4(hex"ac622e17"));
     }
 
+    /// @dev Compact nBits as Bitcoin Core writes them (0x1d00ffff) to header byte order (hex"ffff001d").
+    function _le(
+        uint32 compact
+    ) internal pure returns (bytes4) {
+        return bytes4(
+            (compact >> 24) | ((compact >> 8) & 0xff00) | ((compact << 8) & 0xff0000) | ((compact << 24) & 0xff000000)
+        );
+    }
+
+    /// @dev Bitcoin Core src/test/pow_tests.cpp: CalculateNextWorkRequired(nBits, nFirstBlockTime, nTime).
+    function test_get_next_bits_core_vectors() external {
+        BtcPrism prism = _prism();
+        // get_next_work: no constraint applies (retarget @32256)
+        assertEq(prism.getNextBits(_le(0x1d00ffff), 1261130161, 1262152739), _le(0x1d00d86a));
+        // get_next_work_pow_limit: capped at powLimit (retarget @2016)
+        assertEq(prism.getNextBits(_le(0x1d00ffff), 1231006505, 1233061996), _le(0x1d00ffff));
+        // get_next_work_lower_limit_actual: timespan clamped to 2 weeks / 4 (retarget @68544)
+        assertEq(prism.getNextBits(_le(0x1c05a3f4), 1279008237, 1279297671), _le(0x1c0168fd));
+        // get_next_work_lower_limit_rounding: mantissa not a multiple of 4, exactly 2 weeks / 4
+        assertEq(prism.getNextBits(_le(0x1c05a3f5), 1279297671 - 302400, 1279297671), _le(0x1c0168fd));
+        // get_next_work_negative_actual: last block earlier than the first
+        assertEq(prism.getNextBits(_le(0x1c05a3f4), 1279297671, 1279008237), _le(0x1c0168fd));
+        // get_next_work_upper_limit_actual: timespan clamped to 2 weeks * 4
+        assertEq(prism.getNextBits(_le(0x1c387f6f), 1263163443, 1269211443), _le(0x1d00e1fd));
+        // get_next_work_first_block_time: 2015 intervals of 600s, measured from the first block's own time
+        assertEq(prism.getNextBits(_le(0x1c05a3f4), 1269211443 + 2016 * 600, 1269211443 + 4031 * 600), _le(0x1c05a33c));
+    }
+
+    /**
+     * @dev Every bignum_SetCompact vector of Bitcoin Core src/test/arith_uint256_tests.cpp, through DeriveTarget
+     * (src/pow.cpp): a negative, zero, overflowing or above-powLimit target is invalid, which getTarget reports as 0.
+     */
+    function test_get_target_core_vectors() external {
+        BtcPrism prism = _prism();
+        // zero
+        assertEq(prism.getTarget(_le(0x00000000)), 0);
+        assertEq(prism.getTarget(_le(0x00123456)), 0);
+        assertEq(prism.getTarget(_le(0x01003456)), 0);
+        assertEq(prism.getTarget(_le(0x02000056)), 0);
+        assertEq(prism.getTarget(_le(0x03000000)), 0);
+        assertEq(prism.getTarget(_le(0x04000000)), 0);
+        assertEq(prism.getTarget(_le(0x00923456)), 0);
+        assertEq(prism.getTarget(_le(0x01803456)), 0);
+        assertEq(prism.getTarget(_le(0x02800056)), 0);
+        assertEq(prism.getTarget(_le(0x03800000)), 0);
+        assertEq(prism.getTarget(_le(0x04800000)), 0);
+        // valid, including exponents below 3
+        assertEq(prism.getTarget(_le(0x01123456)), 0x12);
+        assertEq(prism.getTarget(_le(0x02123456)), 0x1234);
+        assertEq(prism.getTarget(_le(0x03123456)), 0x123456);
+        assertEq(prism.getTarget(_le(0x04123456)), 0x12345600);
+        assertEq(prism.getTarget(_le(0x05009234)), 0x92340000);
+        // negative
+        assertEq(prism.getTarget(_le(0x01fedcba)), 0);
+        assertEq(prism.getTarget(_le(0x04923456)), 0);
+        // above powLimit (a valid SetCompact value Core still rejects as a target), and overflowing
+        assertEq(prism.getTarget(_le(0x20123456)), 0);
+        assertEq(prism.getTarget(_le(0xff123456)), 0);
+        // the largest representable target at most powLimit, and the next one up (2^224)
+        assertEq(prism.getTarget(_le(0x1d00ffff)), 0x00000000ffff0000000000000000000000000000000000000000000000000000);
+        assertEq(prism.getTarget(_le(0x1d010000)), 0);
+    }
+
+    /// @dev Core's retarget decodes the previous nBits without a range check and caps the result at powLimit.
+    function test_get_next_bits_unvalidated_previous_bits() external {
+        BtcPrism prism = _prism();
+        assertEq(prism.getNextBits(_le(0x1d010000), 0, 1209600), _le(0x1d00ffff));
+    }
+
+    /// @dev Bitcoin Core accepts a hash equal to the target, and checks the anchor like any other header.
+    function test_revert_constructor_invalid_anchor_target() external {
+        // a target the anchor hash does not meet
+        vm.expectRevert(abi.encodeWithSelector(HashAboveTarget.selector));
+        new BtcPrism(717694, HASH_717694, TIME_717694, _le(0x03000001), TIME_715680, false);
+        // negative
+        vm.expectRevert(abi.encodeWithSelector(HashAboveTarget.selector));
+        new BtcPrism(717694, HASH_717694, TIME_717694, _le(0x1b923456), TIME_715680, false);
+        // above powLimit: any hash would meet it
+        vm.expectRevert(abi.encodeWithSelector(HashAboveTarget.selector));
+        new BtcPrism(717694, HASH_717694, TIME_717694, _le(0x2100ffff), TIME_715680, true);
+        // a hash equal to the target is accepted
+        new BtcPrism(717694, bytes32(uint256(0x123456) << 192), TIME_717694, _le(0x1b123456), TIME_715680, true);
+    }
+
+    /// @dev Testnet skips the difficulty rules, but a header must still carry a target Core accepts.
+    function test_revert_submit_testnet_invalid_target() external {
+        BtcPrism prism = new BtcPrism(717694, HASH_717694, TIME_717694, BITS_355, TIME_715680, true);
+        // Header 717695 with nBits replaced: one above powLimit, one negative. Before Core's range check either
+        // decoded to a target every hash meets.
+        bytes memory head = bytes.concat(VERSION_717695, PARENT_717695, TX_ROOT_717695, NTIME_717695);
+        vm.expectRevert(abi.encodeWithSelector(HashAboveTarget.selector));
+        prism.submit(717695, bytes.concat(head, hex"ffff0021", NONCE_717695));
+        vm.expectRevert(abi.encodeWithSelector(HashAboveTarget.selector));
+        prism.submit(717695, bytes.concat(head, hex"ffffff20", NONCE_717695));
+        assertEq(prism.getLatestBlockHeight(), 717694);
+    }
+
     // --- Submitting headers --- //
 
     function test_submit() external {
@@ -444,7 +541,9 @@ contract BtcPrismTest is Test {
         // After 2000 blocks the slot of tip + 1 still holds block tip - 1999. (Block 717694 stands in for that old
         // block.) Its real successor must not be accepted again at tip + 2.
         uint120 tip = 717680; // offset 2000 of period 355
-        BtcPrismHarness prism = new BtcPrismHarness(tip, keccak256("tip"), TIME_717694, BITS_355, TIME_715680, false);
+        // The anchor must meet its own target, so plant the stand-in tip hash afterwards.
+        BtcPrismHarness prism = new BtcPrismHarness(tip, HASH_717694, TIME_717694, BITS_355, TIME_715680, false);
+        prism.setBlockHash(tip, keccak256("tip"));
         prism.setBlockHash(tip + 1, HASH_717694);
 
         vm.expectRevert(abi.encodeWithSelector(SegmentAboveTip.selector));
@@ -583,9 +682,9 @@ contract BtcPrismTest is Test {
     function test_reorg_counts_erased_blocks() external {
         // A planted branch of three easy blocks 717696..717698 in period 356, replaced by the single real block
         // 717696, which carries more work.
-        BtcPrismHarness prism =
-            new BtcPrismHarness(717698, keccak256("other 717698"), TIME_717697, hex"ffff001d", TIME_717696, false);
+        BtcPrismHarness prism = new BtcPrismHarness(717698, HASH_717697, TIME_717697, hex"ffff001d", TIME_717696, false);
         prism.setPeriod(355, BITS_355, TIME_715680, TIME_717695);
+        prism.setBlockHash(717698, keccak256("other 717698"));
         prism.setBlockHash(717695, HASH_717695);
         prism.setBlockHash(717696, keccak256("other 717696"));
         prism.setBlockHash(717697, keccak256("other 717697"));
