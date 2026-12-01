@@ -8,6 +8,8 @@ import { NoBlock, TooFewConfirmations } from "src/integrations/oracles/bitcoin/e
 import {
     BlockHashMismatch,
     BtcTxProof,
+    InvalidFormat,
+    InvalidMerkleNodePair,
     TxIDMismatch,
     TxMerkleRootMismatch
 } from "src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
@@ -683,6 +685,58 @@ abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
 
         vm.expectPartialRevert(BlockHashMismatch.selector);
         bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+    }
+
+    // --- Transaction version --- //
+
+    /// @dev Versions 1 to 3 are proven alike, with and without a fill tag. 3 is TRUC (BIP 431).
+    function test_verify_transaction_versions() external {
+        MandateOutput memory tagged = _output();
+        MandateOutput memory payout = _payoutOutput();
+        for (uint8 version = 0; version <= 4; ++version) {
+            bool supported = version >= 1 && version <= 3;
+            // An order per version, so that the fill of one version is not attested by another's.
+            bytes32 orderId = bytes32(uint256(version));
+            bytes memory fill = _fillTx(SOLVER, orderId, tagged);
+            bytes memory payment = _paymentTx();
+            fill[0] = payment[0] = bytes1(version);
+
+            BtcTxProof memory proof = _include(fill);
+            if (!supported) vm.expectRevert(InvalidFormat.selector);
+            bitcoinOracle.verify(orderId, tagged, BLOCK_HEIGHT, proof, 0);
+            assertEq(_isAttested(SOLVER, orderId, BLOCK_TIME, tagged), supported);
+
+            proof = _include(payment);
+            if (!supported) vm.expectRevert(InvalidFormat.selector);
+            bitcoinOracle.verify(orderId, payout, BLOCK_HEIGHT, proof, 0);
+            assertEq(_isAttested(_id(PAYOUT_RECIPIENT), orderId, BLOCK_TIME, payout), supported);
+        }
+    }
+
+    /// @dev A 64-byte transaction of a version that can be proven cannot stand in for a pair of Merkle nodes: its
+    /// second half would otherwise pass as the id of a transaction that is not in the block.
+    function test_revert_merkle_node_pair_is_transaction() external {
+        MandateOutput memory output = _payoutOutput();
+        for (uint8 version = 1; version <= 3; ++version) {
+            bytes memory small = abi.encodePacked(
+                version, hex"000000", hex"01", keccak256("prevTx"), uint32(0), hex"00", hex"ffffffff"
+            );
+            small = abi.encodePacked(small, hex"01", uint64(0), hex"04", bytes4(0), uint32(0));
+            (bytes32 left, bytes32 right) = abi.decode(small, (bytes32, bytes32));
+            bytes memory header = _header(_doubleSha(_previousHeader()), _doubleSha(small), BLOCK_TIME);
+            _setTip(BLOCK_HEIGHT);
+            _setBlockHash(BLOCK_HEIGHT, _reverse(_doubleSha(header)));
+
+            BtcTxProof memory proof = BtcTxProof({
+                blockHeader: header,
+                txId: _reverse(right),
+                txIndex: 1,
+                txMerkleProof: abi.encodePacked(_reverse(left)),
+                rawTx: _paymentTx()
+            });
+            vm.expectRevert(abi.encodeWithSelector(InvalidMerkleNodePair.selector, 1, right, left));
+            bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        }
     }
 
     // --- Payout --- //
