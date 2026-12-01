@@ -207,6 +207,16 @@ contract HooklessInputSettlerCompact is InputSettlerBase, UnsignedPurchase, IHoo
         _finalise(order, signatures, solveParams, destination);
     }
 
+    /**
+     * @notice Validates that `destination` is the owner of an order and that its output has been filled, marks the
+     * order claimed and claims its resource lock to the owner.
+     * @param order StandardOrder signed in conjunction with a Compact to form an order.
+     * @param signatures A signature for the sponsor and the allocator. abi.encode(bytes(sponsorSignature),
+     * bytes(allocatorData))
+     * @param solveParams Solve parameters for when the output was filled.
+     * @param destination Has to be the owner of the order: its purchaser, or its payout recipient if it was not
+     * purchased.
+     */
     function _finalise(
         StandardOrder calldata order,
         bytes calldata signatures,
