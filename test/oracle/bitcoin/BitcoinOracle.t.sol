@@ -751,6 +751,24 @@ abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
         vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotPrefix(), "VerifyPayout"));
     }
 
+    /// @dev A payment that spends 5 inputs, as a wallet that gathers small outputs does.
+    /// forge-config: default.isolate = true
+    function test_verify_payout_5_inputs_gas() external {
+        MandateOutput memory output = _payoutOutput();
+        bytes memory inputs;
+        for (uint256 i; i < 5; ++i) {
+            inputs = abi.encodePacked(inputs, keccak256(abi.encode("prevTx", i)), uint32(0), hex"00", hex"ffffffff");
+        }
+        BtcTxProof memory proof = _include(
+            abi.encodePacked(hex"02000000", hex"05", inputs, hex"01", _txOut(SATS_AMOUNT, _p2pkh()), uint32(0))
+        );
+
+        bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotPrefix(), "VerifyPayout5Inputs"));
+
+        assertTrue(_isAttested(_id(PAYOUT_RECIPIENT), ORDER_ID, BLOCK_TIME, output));
+    }
+
     function test_verify_payout(
         bytes32 orderId,
         address payoutRecipient,
