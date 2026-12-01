@@ -135,21 +135,35 @@ contract BtcPrismMainnetTest is Test {
         prism.submit(staleHeight, stale);
         assertEq(prism.getBlockHash(staleHeight + n - 1), staleTip, "stale tip");
 
-        // Guard: the stale branch's timestamps lead to other nBits at the next retarget.
-        uint256 period = staleHeight / PERIOD;
-        (bytes4 bits, uint32 staleStart, uint32 staleEnd) = prism.periods(period);
-        if (staleEnd == 0) staleEnd = _time(_header(headers, (period + 1) * PERIOD - 1 - anchorHeight));
-        bytes memory nextFirst = _header(headers, (period + 1) * PERIOD - anchorHeight);
-        assertNotEq(prism.getNextBits(bits, staleStart, staleEnd), _bits(nextFirst), "stale nBits differ");
+        uint256 nextRetarget = (staleHeight / PERIOD + 1) * PERIOD;
+        _assertStaleBitsDiffer(prism, headers, anchorHeight, nextRetarget);
 
+        // The main branch, as an index into headers.
+        uint256 main = staleHeight - anchorHeight;
         vm.expectRevert(equalWorkError);
-        prism.submit(staleHeight, _slice(headers, staleHeight - anchorHeight, n));
+        prism.submit(staleHeight, _slice(headers, main, n));
 
         vm.expectEmit(address(prism));
-        emit BtcPrism.Reorg(n, staleTip, _hash(_header(headers, staleHeight + n - anchorHeight)));
-        prism.submit(staleHeight, _slice(headers, staleHeight - anchorHeight, n + 1));
+        emit BtcPrism.Reorg(n, staleTip, _hash(_header(headers, main + n)));
+        prism.submit(staleHeight, _slice(headers, main, n + 1));
 
-        _advance(prism, headers, anchorHeight, (period + 1) * PERIOD);
+        _advance(prism, headers, anchorHeight, nextRetarget);
+    }
+
+    /**
+     * @dev Guard: the period timestamps the light client holds lead to other nBits at nextRetarget than the main
+     * chain's. A period end that is not stored yet is the main chain's.
+     */
+    function _assertStaleBitsDiffer(
+        BtcPrism prism,
+        bytes memory headers,
+        uint256 anchorHeight,
+        uint256 nextRetarget
+    ) internal view {
+        (bytes4 bits, uint32 start, uint32 end) = prism.periods(nextRetarget / PERIOD - 1);
+        if (end == 0) end = _time(_header(headers, nextRetarget - 1 - anchorHeight));
+        bytes memory nextFirst = _header(headers, nextRetarget - anchorHeight);
+        assertNotEq(prism.getNextBits(bits, start, end), _bits(nextFirst), "stale nBits differ");
     }
 
     function _deploy(
