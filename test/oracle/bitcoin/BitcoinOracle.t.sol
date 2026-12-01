@@ -390,7 +390,8 @@ abstract contract BitcoinOracleFixture is Test {
 }
 
 abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
-    function _gasSnapshotName() internal pure virtual returns (string memory);
+    /// @dev Prefix of the gas snapshots of the oracle under test.
+    function _gasSnapshotPrefix() internal pure virtual returns (string memory);
 
     // --- Verify --- //
 
@@ -419,7 +420,7 @@ abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
         // Anyone can submit the proof; the solver is the one named on Bitcoin.
         vm.prank(caller);
         bitcoinOracle.verify(orderId, output, BLOCK_HEIGHT, proof, 0);
-        vm.snapshotGasLastCall("oracle", _gasSnapshotName());
+        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotPrefix(), "Verify"));
 
         assertTrue(_isAttested(solver, orderId, BLOCK_TIME, output));
         // The attestation belongs to output.oracle, the caller of hasAttested.
@@ -747,7 +748,7 @@ abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
         BtcTxProof memory proof = _include(_paymentTx());
 
         bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
-        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotName(), "Payout"));
+        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotPrefix(), "VerifyPayout"));
     }
 
     function test_verify_payout(
@@ -1112,6 +1113,26 @@ abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
         assertEq(collateral.balanceOf(POSTER), 0);
         assertEq(bitcoinOracle.credits(POSTER), 0);
         assertEq(bitcoinOracle.credits(BENEFICIARY), 0);
+    }
+
+    /// forge-config: default.isolate = true
+    function test_bond_slash_withdraw_gas() external {
+        MandateOutput memory output = _bondedOutput();
+        collateral.mint(POSTER, BOND);
+        vm.prank(POSTER);
+        collateral.approve(address(bitcoinOracle), BOND);
+
+        vm.prank(POSTER);
+        bitcoinOracle.bond(ORDER_ID, output);
+        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotPrefix(), "Bond"));
+
+        vm.warp(SLASH_TIME + 1);
+        bitcoinOracle.slash(ORDER_ID, output);
+        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotPrefix(), "Slash"));
+
+        vm.prank(BENEFICIARY);
+        bitcoinOracle.withdraw();
+        vm.snapshotGasLastCall("oracle", string.concat(_gasSnapshotPrefix(), "Withdraw"));
     }
 
     function test_bond_proven_in_time() external {
@@ -1756,7 +1777,7 @@ contract BitcoinOracleTest is BitcoinOracleTestBase {
         prism.setBlockHash(height, blockHash);
     }
 
-    function _gasSnapshotName() internal pure override returns (string memory) {
-        return "bitcoinVerify";
+    function _gasSnapshotPrefix() internal pure override returns (string memory) {
+        return "bitcoin";
     }
 }

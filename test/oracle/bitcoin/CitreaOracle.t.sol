@@ -47,7 +47,7 @@ contract CitreaOracleTest is BitcoinOracleTestBase {
         citrea.setBlockHash(height, blockHash);
     }
 
-    function _gasSnapshotName() internal pure override returns (string memory) {
-        return "citreaVerify";
+    function _gasSnapshotPrefix() internal pure override returns (string memory) {
+        return "citrea";
     }
 }
