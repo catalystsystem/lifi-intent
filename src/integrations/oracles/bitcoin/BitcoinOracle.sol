@@ -211,12 +211,12 @@ contract BitcoinOracle is BaseInputOracle {
      * @return commitment Commitment to the order and output the payer filled.
      */
     function _readFillTag(
-        bytes memory script
+        bytes calldata script
     ) internal pure returns (bytes32 solver, bytes32 commitment) {
         if (script.length != FILL_TAG_LENGTH || bytes3(script) != FILL_TAG_PREFIX) revert InvalidFillTag(script);
         assembly ("memory-safe") {
-            solver := mload(add(script, 0x23))
-            commitment := mload(add(script, 0x43))
+            solver := calldataload(add(script.offset, 0x03))
+            commitment := calldataload(add(script.offset, 0x23))
         }
     }
 
@@ -372,10 +372,12 @@ contract BitcoinOracle is BaseInputOracle {
     function _validatePayment(
         MandateOutput calldata output,
         uint256 sats,
-        bytes memory paymentScript
+        bytes calldata paymentScript
     ) internal pure {
         bytes memory outputScript = _bitcoinScript(output.token, output.recipient);
-        if (!BtcProof.compareScripts(outputScript, paymentScript)) revert ScriptMismatch(outputScript, paymentScript);
+        if (!BtcProof.compareScriptsCM(paymentScript, outputScript)) {
+            revert ScriptMismatch(outputScript, paymentScript);
+        }
         // The exact amount is required: a payment is bound to this output, not to a minimum.
         if (sats != output.amount) revert BadAmount();
     }
@@ -432,7 +434,7 @@ contract BitcoinOracle is BaseInputOracle {
         bytes32 blockHash = _getConfirmedBlockHash(_getNumConfirmations(output.token), blockNum);
         // This function validates that blockHash == hash(inclusionProof.blockHeader);
         // Fails if txOutIndex + 1 does not exist.
-        (uint256 sats, bytes memory paymentScript, bytes memory tagScript) =
+        (uint256 sats, bytes calldata paymentScript, bytes calldata tagScript) =
             BtcProof.validateTxData(blockHash, inclusionProof, txOutIndex);
         _validatePayment(output, sats, paymentScript);
 
@@ -469,7 +471,7 @@ contract BitcoinOracle is BaseInputOracle {
 
         bytes32 blockHash = _getConfirmedBlockHash(_getNumConfirmations(output.token), blockNum);
         // This function validates that blockHash == hash(inclusionProof.blockHeader);
-        (uint256 sats, bytes memory paymentScript) = BtcProof.validateTx(blockHash, inclusionProof, txOutIndex);
+        (uint256 sats, bytes calldata paymentScript) = BtcProof.validateTx(blockHash, inclusionProof, txOutIndex);
         _validatePayment(output, sats, paymentScript);
 
         if (amount != 0) _settleBond(orderId, output, amount, beneficiary, slashTime);

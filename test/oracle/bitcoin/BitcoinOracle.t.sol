@@ -714,28 +714,51 @@ abstract contract BitcoinOracleTestBase is BitcoinOracleFixture {
         }
     }
 
-    /// @dev A 64-byte transaction of a version that can be proven cannot stand in for a pair of Merkle nodes: its
-    /// second half would otherwise pass as the id of a transaction that is not in the block.
+    /// @dev 1 input with a signature script of k bytes and 1 output with a script of 4 - k bytes: 64 bytes.
+    function _transaction64(
+        uint8 version,
+        uint8 k
+    ) internal pure returns (bytes memory small) {
+        small = abi.encodePacked(
+            version, hex"000000", hex"01", keccak256("prevTx"), uint32(0), k, new bytes(k), hex"ffffffff"
+        );
+        small =
+            abi.encodePacked(small, hex"01", Endian.reverse64(SATS_AMOUNT), uint8(4 - k), new bytes(4 - k), uint32(0));
+        assertEq(small.length, 64);
+    }
+
+    /// @dev A 64-byte transaction cannot stand in for a pair of Merkle nodes, whatever its version: its second half
+    /// would otherwise pass as the id of a transaction that is not in the block.
     function test_revert_merkle_node_pair_is_transaction() external {
         MandateOutput memory output = _payoutOutput();
-        for (uint8 version = 1; version <= 3; ++version) {
-            bytes memory small = abi.encodePacked(
-                version, hex"000000", hex"01", keccak256("prevTx"), uint32(0), hex"00", hex"ffffffff"
-            );
-            small = abi.encodePacked(small, hex"01", uint64(0), hex"04", bytes4(0), uint32(0));
-            (bytes32 left, bytes32 right) = abi.decode(small, (bytes32, bytes32));
-            bytes memory header = _header(_doubleSha(_previousHeader()), _doubleSha(small), BLOCK_TIME);
-            _setTip(BLOCK_HEIGHT);
-            _setBlockHash(BLOCK_HEIGHT, _reverse(_doubleSha(header)));
+        uint8[6] memory versions = [1, 2, 3, 0, 4, 255];
+        for (uint256 v; v < versions.length; ++v) {
+            for (uint8 k; k <= 4; ++k) {
+                bytes memory small = _transaction64(versions[v], k);
+                (bytes32 left, bytes32 right) = abi.decode(small, (bytes32, bytes32));
+                bytes memory header = _header(_doubleSha(_previousHeader()), _doubleSha(small), BLOCK_TIME);
+                _setTip(BLOCK_HEIGHT);
+                _setBlockHash(BLOCK_HEIGHT, _reverse(_doubleSha(header)));
 
-            BtcTxProof memory proof = BtcTxProof({
-                blockHeader: header,
-                txId: _reverse(right),
-                txIndex: 1,
-                txMerkleProof: abi.encodePacked(_reverse(left)),
-                rawTx: _paymentTx()
-            });
-            vm.expectRevert(abi.encodeWithSelector(InvalidMerkleNodePair.selector, 1, right, left));
+                BtcTxProof memory proof = BtcTxProof({
+                    blockHeader: header,
+                    txId: _reverse(right),
+                    txIndex: 1,
+                    txMerkleProof: abi.encodePacked(_reverse(left)),
+                    rawTx: _paymentTx()
+                });
+                vm.expectRevert(abi.encodeWithSelector(InvalidMerkleNodePair.selector, 1, right, left));
+                bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
+            }
+        }
+    }
+
+    /// @dev 64 bytes that hash to a proven id may be 2 nodes of the tree and not a transaction: they are not read.
+    function test_revert_transaction_of_64_bytes() external {
+        MandateOutput memory output = _payoutOutput();
+        for (uint8 k; k <= 4; ++k) {
+            BtcTxProof memory proof = _include(_transaction64(2, k));
+            vm.expectRevert(InvalidFormat.selector);
             bitcoinOracle.verify(ORDER_ID, output, BLOCK_HEIGHT, proof, 0);
         }
     }
