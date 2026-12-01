@@ -30,8 +30,10 @@ import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
  *    where outputHash is MandateOutputEncodingLib.getMandateOutputHash(output).
  *
  * The solver is read from the tag, so a proof can only ever credit the party the payer named. The commitment covers the
- * order and every field of the output (including this oracle as settler and its chain), so a payment fills exactly 1
- * output of 1 order and neither an unrelated nor an earlier payment to the same recipient can be proven as a fill.
+ * order and every field of the output (including this oracle as settler and its chain), so a payment fills 1 output of
+ * 1 order and neither an unrelated nor an earlier payment to the same recipient can be proven as a fill. Outputs of an
+ * order that are equal in every field share a commitment and an attestation: 1 payment proves all of them, so an order
+ * must not repeat an output.
  *
  * Nothing on Bitcoin stops 2 solvers from paying the same output: both payments can be proven and the input settler
  * pays whoever finalises first. Orders that need protection against that name their solver through an exclusive limit
