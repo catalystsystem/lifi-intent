@@ -901,4 +901,44 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         }
         assertEq(token.totalSupply(), 2 * uint256(amount));
     }
+
+    // --- Gas --- //
+
+    /// @dev Anyone finalises: the token is withdrawn to the payout recipient and the fallback is checked for.
+    /// forge-config: default.isolate = true
+    function test_finalise_gas() external {
+        StandardOrder memory order = _order(false);
+        bytes memory signatures = _signatures(order);
+
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+        vm.snapshotGasLastCall("inputSettler", "hooklessCompactFinalise");
+    }
+
+    /// @dev The owner finalises: the fallback is the owner's to accept, so it is not checked for.
+    /// forge-config: default.isolate = true
+    function test_finalise_by_owner_gas() external {
+        StandardOrder memory order = _order(false);
+        bytes memory signatures = _signatures(order);
+
+        vm.prank(recipient);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+        vm.snapshotGasLastCall("inputSettler", "hooklessCompactFinaliseByOwner");
+    }
+
+    /// forge-config: default.isolate = true
+    function test_purchase_finalise_gas() external {
+        StandardOrder memory order = _order(true);
+        bytes memory sponsorSignature = _sign(order);
+        token.mint(buyer, AMOUNT);
+
+        vm.prank(buyer);
+        hookless.purchaseOrder(order, sponsorSignature, buyerId, FEE);
+        vm.snapshotGasLastCall("inputSettler", "hooklessCompactPurchaseOrder");
+
+        bytes memory signatures = _signatures(order);
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(NOW), buyerId);
+        vm.snapshotGasLastCall("inputSettler", "hooklessCompactFinalisePurchased");
+    }
 }
