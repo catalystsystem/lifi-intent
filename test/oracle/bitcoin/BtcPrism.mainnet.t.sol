@@ -39,7 +39,7 @@ contract BtcPrismMainnetTest is Test {
         BtcPrism prism = new BtcPrism(2017, bytes32(uint256(1)), 1, hex"ffff001d", 1, true);
         for (uint256 i = 0; i < 2 * retargets + 1; ++i) {
             bytes memory header = _header(headers, i);
-            assertLt(uint256(_hash(header)), prism.getTarget(_bits(header)), "proof of work");
+            assertLe(uint256(_hash(header)), prism.getTarget(_bits(header)), "proof of work");
             if (i % 2 == 1) assertEq(_bits(header), _bits(_header(headers, i - 1)), "one nBits per period");
             if (i % 2 == 0 && i > 0) {
                 bytes memory first = _header(headers, i - 2);

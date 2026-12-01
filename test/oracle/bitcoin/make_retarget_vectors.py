@@ -66,7 +66,7 @@ def main():
         if headers[h][4:36] != prev:
             sys.exit(f"header {h} does not link to its parent")
         prev = dsha(headers[h])
-        if int.from_bytes(prev, "little") >= target(bits(h)):
+        if int.from_bytes(prev, "little") > target(bits(h)):
             sys.exit(f"header {h} fails its proof of work")
         if h % PERIOD != 0 and bits(h) != bits(h - 1):
             sys.exit(f"header {h} changes nBits within a period")
