@@ -1450,4 +1450,61 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         vm.stopPrank();
         assertEq(address(settler).balance, 0);
     }
+
+    // --- Gas --- //
+
+    /// forge-config: default.isolate = true
+    function test_open_gas() external {
+        StandardOrder memory order = _order(AMOUNT, 0);
+        _fund(token, solver, AMOUNT);
+
+        vm.prank(solver);
+        settler.open(order);
+        vm.snapshotGasLastCall("inputSettler", "hooklessEscrowOpen");
+    }
+
+    /// forge-config: default.isolate = true
+    function test_open_for_permit2_gas() external {
+        StandardOrder memory order = _order(AMOUNT, 0);
+        token.mint(solver, AMOUNT);
+        bytes memory signature = _permit2Signature(address(settler), order);
+
+        vm.prank(anyone);
+        settler.openFor(order, solver, signature);
+        vm.snapshotGasLastCall("inputSettler", "hooklessEscrowOpenForPermit2");
+    }
+
+    /// forge-config: default.isolate = true
+    function test_open_for_3009_gas() external {
+        StandardOrder memory order = _order(AMOUNT, 0);
+        token.mint(solver, AMOUNT);
+        bytes memory signature = _3009Signature(address(settler), order);
+
+        vm.prank(anyone);
+        settler.openFor(order, solver, signature);
+        vm.snapshotGasLastCall("inputSettler", "hooklessEscrowOpenFor3009");
+    }
+
+    /// forge-config: default.isolate = true
+    function test_purchase_finalise_refund_gas() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, PURCHASABLE, address(this));
+        _open(order);
+        _fund(token, purchaser, AMOUNT);
+
+        vm.prank(purchaser);
+        settler.purchaseOrder(order, newOwnerId, FEE);
+        vm.snapshotGasLastCall("inputSettler", "hooklessEscrowPurchaseOrder");
+
+        _attest(order, recipientId, fillDeadline);
+        vm.prank(anyone);
+        settler.finalise(order, _solveParams(), newOwnerId);
+        vm.snapshotGasLastCall("inputSettler", "hooklessEscrowFinalise");
+
+        order.nonce = 1;
+        _open(order);
+        vm.warp(uint256(expires) + 1);
+        vm.prank(anyone);
+        settler.refund(order);
+        vm.snapshotGasLastCall("inputSettler", "hooklessEscrowRefund");
+    }
 }
