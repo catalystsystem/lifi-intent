@@ -241,6 +241,21 @@ contract BtcPrismTest is Test {
         assertEq(prism.getBlockHash(717695), HASH_717695);
     }
 
+    /// @dev A single header: the last of its period, the first of the next (a retarget), then one inside a period.
+    /// forge-config: default.isolate = true
+    function test_submit_gas() external {
+        BtcPrism prism = _prism();
+
+        prism.submit(717695, HEADER_717695);
+        vm.snapshotGasLastCall("oracle", "btcPrismSubmitPeriodEnd");
+
+        prism.submit(717696, HEADER_717696);
+        vm.snapshotGasLastCall("oracle", "btcPrismSubmitRetarget");
+
+        prism.submit(717697, HEADER_717697);
+        vm.snapshotGasLastCall("oracle", "btcPrismSubmit");
+    }
+
     function test_revert_submit_invalid_header() external {
         BtcPrism prism = _prism();
 
