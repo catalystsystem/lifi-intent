@@ -53,7 +53,7 @@ contract BitcoinOracle is BaseInputOracle {
     );
     event OutputVerified(bytes32 verificationContext);
 
-    event OutputClaimed(bytes32 indexed orderId, bytes32 outputId);
+    event OutputClaimed(bytes32 indexed orderId, bytes32 solver, bytes32 outputId);
     event OutputDisputed(bytes32 indexed orderId, bytes32 outputId);
     event OutputOptimisticallyVerified(bytes32 indexed orderId, bytes32 outputId);
     event OutputDisputeFinalised(bytes32 indexed orderId, bytes32 outputId);
@@ -580,7 +580,7 @@ contract BitcoinOracle is BaseInputOracle {
         uint256 collateralAmount = output.amount * multiplier;
         SafeERC20.safeTransferFrom(COLLATERAL_TOKEN, msg.sender, address(this), collateralAmount);
 
-        emit OutputClaimed(orderId, outputId);
+        emit OutputClaimed(orderId, solver, outputId);
     }
 
     /**

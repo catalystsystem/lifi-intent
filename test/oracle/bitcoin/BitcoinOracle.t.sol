@@ -35,7 +35,7 @@ contract BitcoinOracleHarness is BitcoinOracle {
 }
 
 contract BitcoinOracleTest is Test {
-    event OutputClaimed(bytes32 indexed orderId, bytes32 outputId);
+    event OutputClaimed(bytes32 indexed orderId, bytes32 solver, bytes32 outputId);
 
     uint32 maxTimeIncrement = 1 days - 1;
 
@@ -128,7 +128,7 @@ contract BitcoinOracleTest is Test {
         }
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, solver, bitcoinOracle.outputIdentifier(output));
 
         vm.prank(caller);
         bitcoinOracle.claim(solver, orderId, output);
@@ -1008,7 +1008,7 @@ contract BitcoinOracleTest is Test {
         token.approve(address(bitcoinOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, solver, bitcoinOracle.outputIdentifier(output));
 
         vm.prank(caller);
         bitcoinOracle.claim(solver, orderId, output);
@@ -1082,7 +1082,7 @@ contract BitcoinOracleTest is Test {
         token.approve(address(bitcoinOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, solver, bitcoinOracle.outputIdentifier(output));
 
         vm.prank(caller);
         bitcoinOracle.claim(solver, orderId, output);
@@ -1161,7 +1161,7 @@ contract BitcoinOracleTest is Test {
         bytes32 outputId = bitcoinOracle.outputIdentifier(output);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, solver, bitcoinOracle.outputIdentifier(output));
 
         vm.prank(caller);
         bitcoinOracle.claim(solver, orderId, output);
@@ -1227,7 +1227,7 @@ contract BitcoinOracleTest is Test {
         bytes32 outputId = bitcoinOracle.outputIdentifier(output);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, solver, bitcoinOracle.outputIdentifier(output));
 
         vm.prank(caller);
         bitcoinOracle.claim(solver, orderId, output);
@@ -1379,7 +1379,7 @@ contract BitcoinOracleTest is Test {
         token.approve(address(bitcoinOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, solver, bitcoinOracle.outputIdentifier(output));
 
         vm.prank(caller);
         bitcoinOracle.claim(solver, orderId, output);
@@ -1438,7 +1438,7 @@ contract BitcoinOracleTest is Test {
         token.approve(address(bitcoinOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, solver, bitcoinOracle.outputIdentifier(output));
 
         vm.prank(caller);
         bitcoinOracle.claim(solver, orderId, output);
