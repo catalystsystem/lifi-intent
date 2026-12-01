@@ -122,6 +122,11 @@ contract HooklessInputSettlerEscrow is
         return ISignatureTransfer(0x000000000022D473030F116dDEE9F6B43aC78BA3);
     }
 
+    /**
+     * @notice Computes the order identifier of an order. It is bound to this settler and its chain.
+     * @param order StandardOrder representing the order.
+     * @return bytes32 Identifier of the order.
+     */
     function orderIdentifier(
         StandardOrder calldata order
     ) external view returns (bytes32) {
@@ -333,6 +338,15 @@ contract HooklessInputSettlerEscrow is
         _finalise(order, solveParams, destination);
     }
 
+    /**
+     * @notice Validates that an order is Deposited, that `destination` is its owner and that its output has been
+     * filled, then pays the input to the owner.
+     * @dev The fill is validated before the order is resolved. Nothing is called in between but the input oracle,
+     * through a static call.
+     * @param order StandardOrder description of the order.
+     * @param solveParams Timestamp and attested solver of the fill of the order's output.
+     * @param destination Has to be the order's owner: its purchaser, or else its payout recipient.
+     */
     function _finalise(
         StandardOrder calldata order,
         SolveParams[] calldata solveParams,
