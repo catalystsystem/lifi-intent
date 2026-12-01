@@ -20,6 +20,9 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
         "BatchCompact(address arbiter,address sponsor,uint256 nonce,uint256 expires,Lock[] commitments,Mandate mandate)Lock(bytes12 lockTag,address token,uint256 amount)Mandate(uint32 fillDeadline,address inputOracle,MandateOutput[] outputs)MandateOutput(bytes32 oracle,bytes32 settler,uint256 chainId,bytes32 token,uint256 amount,bytes32 recipient,bytes callbackData,bytes context)"
     );
 
+    /// @dev 0xBC in the 20th byte from the right, then 1 confirmation and P2WPKH in the last 2 bytes.
+    bytes32 constant BITCOIN_TOKEN = 0x000000000000000000000000BC00000000000000000000000000000000000103;
+
     uint64 constant FEE = 0.001e18; // 0.1%
     uint256 constant AMOUNT = 1000e18;
     uint256 constant PAID = 999e18;
@@ -87,8 +90,7 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
             oracle: bytes32(uint256(uint160(alwaysYesOracle))),
             settler: bytes32(uint256(uint160(alwaysYesOracle))),
             chainId: block.chainid,
-            // Bitcoin, 1 confirmation, P2WPKH.
-            token: bytes32(uint256(0xBC0103)),
+            token: BITCOIN_TOKEN,
             amount: 100_000,
             recipient: keccak256("bitcoin script"),
             callbackData: hex"",
