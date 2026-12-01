@@ -4,6 +4,10 @@ pragma solidity >=0.8.0;
 import { Endian } from "./Endian.sol";
 import "./interfaces/IBtcPrism.sol";
 
+// Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/BtcPrism.sol at
+// 25fabbc0faf225d321d1d2087a6920a833928949, formatted with this repository's forge fmt. Change it there first, then
+// vendor the new revision.
+
 // BtcPrism lets you prove that a Bitcoin transaction executed, on Ethereum. It
 // does this by running an on-chain light client.
 //
@@ -66,8 +70,9 @@ contract BtcPrism is IBtcPrism {
      *          argument is necessary because the Bitcoin testnet does not
      *          respect the difficulty rules, so we disable block difficulty
      *          checks in order to track it.
-     *  @param _bits nBits of the anchor block itself, header byte order. On mainnet this is also its period's. Must be
-     *         a valid target the anchor hash meets, as Bitcoin Core requires of every header.
+     *  @param _bits nBits of the anchor block itself, header byte order. On mainnet this is also
+     *         its period's. Must be a valid target the anchor hash meets, as Bitcoin Core requires
+     *         of every header.
      *  @param _periodStartTime timestamp of the first block of the anchor block's period.
      *         Must be nonzero on mainnet, as must _blockTime when the anchor is the last
      *         block of its period (height % 2016 == 2015). Must equal _blockTime on mainnet
@@ -141,6 +146,7 @@ contract BtcPrism is IBtcPrism {
         bytes calldata blockHeaders
     ) public {
         unchecked {
+
             require(blockHeight > 2016); // Is needed for unchecked math.
 
             uint256 numHeaders = blockHeaders.length / 80;
@@ -180,8 +186,7 @@ contract BtcPrism is IBtcPrism {
             uint256 nReorg = 0;
             for (uint256 i = 0; i < numHeaders; ++i) {
                 // unchecked: This might overflow if numheaders = type(uint256).max - type(uint256).max/2016. But that
-                // is such a massive number
-                // that it is not going to overflow.
+                // is such a massive number that it is not going to overflow.
                 uint256 blockNum = blockHeight + i;
                 bool changed = submitBlock(blockNum, blockHeaders[80 * i:80 * (i + 1)]); // unchecked: Overflows if
                 // blockHeaders.length == type(uint256).max.
@@ -232,6 +237,7 @@ contract BtcPrism is IBtcPrism {
         uint256 height
     ) private view returns (uint256) {
         unchecked {
+
             uint256 target = getTarget(periods[period].bits);
             // unchecked: The maximum target is around 2^224 < 2**256
             // ~target / (target + 1) is type(uint256).max if target == 0
@@ -257,6 +263,7 @@ contract BtcPrism is IBtcPrism {
         bytes calldata blockHeader
     ) private returns (bool changed) {
         unchecked {
+
             require(blockHeight > 2016);
 
             // compute the block hash
@@ -341,22 +348,20 @@ contract BtcPrism is IBtcPrism {
     }
 
     /**
-     * @notice Bitcoin Core's DeriveTarget: decodes nBits (header byte order) as arith_uint256::SetCompact does and
-     *         returns 0 for a target Core rejects: negative, zero, overflowing or above powLimit.
+     * @notice Bitcoin Core's DeriveTarget: decodes nBits (header byte order) as arith_uint256::SetCompact
+     *          does and returns 0 for a target Core rejects: negative, zero, overflowing or above powLimit.
      */
     function getTarget(
         bytes32 bits
     ) public pure returns (uint256 target) {
         target = _setCompact(bits);
-        // Negative or above powLimit. A shift that overflowed leaves 0 or a value of at least 2^240, so it is caught
-        // too.
+        // Negative or above powLimit. A shift that overflowed leaves 0 or a value above powLimit, so it is caught too.
         if (bits[2] & 0x80 != 0 || target > POW_LIMIT) return 0;
     }
 
     /**
-     * @dev arith_uint256::SetCompact's value of nBits (header byte order): the sign bit is dropped and bits shifted
-     * past
-     *      256 are lost.
+     * @dev arith_uint256::SetCompact's value of nBits (header byte order): the sign bit is dropped and
+     *       bits shifted past 256 are lost.
      */
     function _setCompact(
         bytes32 bits
