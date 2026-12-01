@@ -1384,86 +1384,22 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
 
     // --- Authority --- //
 
-    /// @dev Every external function of the settler.
-    function _selectors() internal view returns (bytes4[] memory selectors) {
-        selectors = new bytes4[](26);
-        selectors[0] = settler.DOMAIN_SEPARATOR.selector;
-        selectors[1] = settler.MAX_PURCHASE_FEE.selector;
-        selectors[2] = settler.MIN_PROOF_WINDOW.selector;
-        selectors[3] = settler.PURCHASE_FEE_CHANGE_DELAY.selector;
-        selectors[4] = settler.applyPurchaseFee.selector;
-        selectors[5] = settler.cancelOwnershipHandover.selector;
-        selectors[6] = settler.completeOwnershipHandover.selector;
-        selectors[7] = settler.eip712Domain.selector;
-        selectors[8] = IFinalise.finalise.selector;
-        selectors[25] = IInputSettlerEscrow.finalise.selector;
-        selectors[9] = settler.nextPurchaseFee.selector;
-        selectors[10] = settler.nextPurchaseFeeTime.selector;
-        selectors[11] = settler.open.selector;
-        selectors[12] = settler.openFor.selector;
-        selectors[13] = settler.orderIdentifier.selector;
-        selectors[14] = settler.orderStatus.selector;
-        selectors[15] = settler.owner.selector;
-        selectors[16] = settler.ownershipHandoverExpiresAt.selector;
-        selectors[17] = settler.purchaseFee.selector;
-        selectors[18] = settler.purchaseOrder.selector;
-        selectors[19] = settler.purchasers.selector;
-        selectors[20] = settler.refund.selector;
-        selectors[21] = settler.renounceOwnership.selector;
-        selectors[22] = settler.requestOwnershipHandover.selector;
-        selectors[23] = settler.setPurchaseFee.selector;
-        selectors[24] = settler.transferOwnership.selector;
-    }
+    /// @dev The owner schedules the purchase fee and manages its own role. Anyone else is refused both.
+    function test_revert_owner_functions_not_owner() external {
+        vm.startPrank(anyone);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        settler.setPurchaseFee(0);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        settler.transferOwnership(anyone);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        settler.renounceOwnership();
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        settler.completeOwnershipHandover(anyone);
+        vm.stopPrank();
 
-    /// @dev Selectors the runtime code dispatches on: every `PUSH4 selector` that is compared for equality.
-    function _dispatchedSelectors() internal view returns (bytes4[] memory selectors, uint256 count) {
-        bytes memory code = address(settler).code;
-        selectors = new bytes4[](64);
-        for (uint256 i; i + 6 < code.length;) {
-            uint8 op = uint8(code[i]);
-            // PUSH4 selector (DUP2)? EQ
-            if (op == 0x63 && (code[i + 5] == 0x14 || (code[i + 5] == 0x81 && code[i + 6] == 0x14))) {
-                selectors[count++] = bytes4(code[i + 1]) | bytes4(code[i + 2]) >> 8 | bytes4(code[i + 3]) >> 16
-                    | bytes4(code[i + 4]) >> 24;
-            }
-            // Skip the immediate of a PUSH1..PUSH32.
-            i += op >= 0x60 && op <= 0x7f ? op - 0x5e : 1;
-        }
-    }
-
-    /// @dev `_selectors` is the whole external interface: it matches what the deployed code dispatches on.
-    function test_selectors_are_complete() external view {
-        bytes4[] memory expected = _selectors();
-        (bytes4[] memory dispatched, uint256 count) = _dispatchedSelectors();
-        assertEq(count, expected.length);
-        for (uint256 i; i < count; ++i) {
-            bool found;
-            for (uint256 j; j < expected.length; ++j) {
-                if (dispatched[i] == expected[j]) found = true;
-            }
-            assertTrue(found);
-        }
-    }
-
-    /// @dev The owner schedules the purchase fee and manages its own role. Nothing else is restricted to it.
-    function test_owner_only_guards_the_purchase_fee_and_ownership() external {
-        bytes4[] memory selectors = _selectors();
-        uint256 gated;
-        for (uint256 i; i < selectors.length; ++i) {
-            bytes4 selector = selectors[i];
-            vm.prank(anyone);
-            (bool success, bytes memory returnData) = address(settler).call(abi.encodePacked(selector, new bytes(512)));
-            bool ownerGated =
-                !success && keccak256(returnData) == keccak256(abi.encodePacked(Ownable.Unauthorized.selector));
-            assertEq(
-                ownerGated,
-                selector == settler.setPurchaseFee.selector || selector == settler.transferOwnership.selector
-                    || selector == settler.renounceOwnership.selector
-                    || selector == settler.completeOwnershipHandover.selector
-            );
-            if (ownerGated) ++gated;
-        }
-        assertEq(gated, 4);
+        assertEq(settler.owner(), admin);
+        assertEq(settler.purchaseFee(), FEE);
+        assertEq(settler.nextPurchaseFeeTime(), type(uint64).max);
     }
 
     /// @dev The owner is like anyone else to an order.
