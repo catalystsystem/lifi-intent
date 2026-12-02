@@ -30,5 +30,7 @@
   "minTimestamp1": "483",
   "tronEscrowFinaliseSelfWithFee": "111107",
   "validate2Fills": "9617",
-  "validate2FillsMultipleSolvers": "9617"
+  "validate2FillsMultipleSolvers": "9617",
+  "hooklessCompactFinalise": "151002",
+  "hooklessCompactFinaliseBySolver": "147199"
 }
