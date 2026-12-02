@@ -16,6 +16,7 @@ import { MandateOutput, MandateOutputEncodingLib } from "../../../libs/MandateOu
 import { OutputVerificationLib } from "../../../libs/OutputVerificationLib.sol";
 
 import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
+import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
 
 /**
  * @dev Bitcoin oracle can operate in 2 modes:
@@ -31,6 +32,32 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * encoded in the token as the right most byte. Another byte of the token is used to set confirmations as a uint8.
  * The result is the token is: 30B: BITCOIN_AS_TOKEN | 1B: Confirmations | 1B: Address type.
  *
+ * A Bitcoin payment does not say who made it. Who a proven payment is credited to is set by the output's context:
+ * - Open outputs (empty, 0x00 or 0xB0 | multiplier (8)): the solver registered through claim. The output has to be
+ *   claimed before it is paid.
+ * - Exclusive outputs: the exclusiveFor of the context, without a claim. They are either exclusive for good
+ *   (0xef | exclusiveFor (32)) or until a start time (0xe0 | exclusiveFor (32) | startTime (4), the exclusive limit
+ *   order of FulfilmentLib). A payment whose fill timestamp is before startTime is credited to exclusiveFor. From
+ *   startTime the output is an open output: it can be claimed, and a payment is credited to the claimed solver.
+ * Any other context is rejected. Auction contexts are not supported: a payment has to be of exactly output.amount.
+ *
+ * The fill timestamp of an exclusive output is the timestamp of the Bitcoin block that includes the payment. Bitcoin
+ * block timestamps are loose: they may be up to 2 hours ahead of real time and only have to be later than the median
+ * of the previous 11 blocks. Around the startTime of a 0xe0 output a payment can therefore land on either side:
+ * - exclusiveFor has to pay early enough for the payment to be included in a block timestamped before startTime. A
+ *   later payment is credited to whoever holds the claim.
+ * - A solver that claims after startTime has to wait for the median time past of Bitcoin to reach startTime before
+ *   paying. An earlier payment may be included in a block timestamped before startTime and credited to exclusiveFor.
+ * Proving a fill of exclusiveFor takes the claim of a 0xe0 output if it is free, so that the output cannot be claimed
+ * once it is proven filled. A claim made before that proof stands: both fills can then be attested, as 2 payments of
+ * an open output by its claimed solver can, and whoever relies on the attestations settles the first it is given.
+ *
+ * The exclusive path has no optimistic route. A payment has to reach its confirmations and be proven within
+ * CAN_VALIDATE_OUTPUTS_FOR of its block's timestamp, or it can never be proven.
+ *
+ * Nothing ties a payment to an order: any payment of output.amount to the output's script proves every output that
+ * names them, for as long as the payment can be validated. A Bitcoin address has to be used for 1 order only.
+ *
  * 0xB17C012
  */
 contract BitcoinOracle is BaseInputOracle {
@@ -42,6 +69,9 @@ contract BitcoinOracle is BaseInputOracle {
     error BadTokenFormat();
     error BlockhashMismatch(bytes32 actual, bytes32 proposed);
     error Disputed();
+    /// @dev The output is exclusive: it cannot be claimed yet, or its fill has to be timestamped by its own block.
+    error ExclusiveTo(bytes32 exclusiveFor);
+    error NotImplemented();
     error NotClaimed();
     error NotDisputed();
     error TooEarly();
@@ -77,6 +107,11 @@ contract BitcoinOracle is BaseInputOracle {
     /// implementations that are only reading the last 20 bytes, still notice this is a Bitcoin address.
     /// This also standardizes support for other light clients coins (Lightcoin 0x1C?)
     bytes30 constant BITCOIN_AS_TOKEN = 0x000000000000000000000000BC0000000000000000000000000000000000;
+
+    /// @dev Context of an open output that sets the collateral multiplier of its claim: 0xB0 | multiplier (8).
+    bytes1 constant MULTIPLIER_ORDER = 0xB0;
+    /// @dev Context of an output that is exclusive for good: 0xef | exclusiveFor (32).
+    bytes1 constant FULLY_EXCLUSIVE_ORDER = 0xef;
 
     address public immutable LIGHT_CLIENT;
 
@@ -188,26 +223,45 @@ contract BitcoinOracle is BaseInputOracle {
     }
 
     /**
-     * @notice Reads the multiplier from the order context.
-     * The expected encoding of the context is:
-     * 0xB0: Bitcoin multiplier : B1:orderType | B8:multiplier
-     * @dev Returns DEFAULT_COLLATERAL_MULTIPLIER if context can not be decoded.
+     * @notice Decodes the context of an output. Reverts unless the context is one of:
+     * - Empty or 0x00: open output with the default collateral multiplier.
+     * - 0xB0 | multiplier (8): open output. A multiplier of 0 is the default collateral multiplier.
+     * - 0xe0 | exclusiveFor (32) | startTime (4): exclusive to exclusiveFor until startTime, open from then on.
+     * - 0xef | exclusiveFor (32): exclusive to exclusiveFor for good.
      * @param context Output context to be decoded.
-     * @return multiplier Collateral multiplier
+     * @return multiplier Collateral multiplier of a claim on the output.
+     * @return exclusiveFor Identifier credited without a claim for fills before exclusiveUntil. 0 for open outputs.
+     * @return exclusiveUntil Timestamp from which the output is open. 0 for open outputs and type(uint256).max for
+     * outputs that never open.
      */
-    function _readMultiplier(
+    function _readContext(
         bytes calldata context
-    ) internal view returns (uint256 multiplier) {
-        uint256 fulfillmentLength = context.length;
-        if (fulfillmentLength == 0) return DEFAULT_COLLATERAL_MULTIPLIER;
-        if (bytes1(context) == 0xB0 && fulfillmentLength == 9) {
-            assembly ("memory-safe") {
-                // Loads 1-33 bytes of context. We need to move the 8 leftmost bits to the right.
-                // This turns multiplier into uint8
-                multiplier := shr(mul(24, 8), calldataload(add(context.offset, 0x01)))
-            }
+    ) internal view returns (uint256 multiplier, bytes32 exclusiveFor, uint256 exclusiveUntil) {
+        multiplier = DEFAULT_COLLATERAL_MULTIPLIER;
+        uint256 contextLength = context.length;
+        if (contextLength == 0) return (multiplier, bytes32(0), 0);
+
+        bytes1 orderType = FulfilmentLib.orderType(context);
+        if (orderType == FulfilmentLib.LIMIT_ORDER) {
+            if (contextLength != 1) revert FulfilmentLib.InvalidContextDataLength();
+        } else if (orderType == MULTIPLIER_ORDER) {
+            if (contextLength != 9) revert FulfilmentLib.InvalidContextDataLength();
+            uint256 contextMultiplier = uint64(bytes8(context[1:9]));
+            if (contextMultiplier != 0) multiplier = contextMultiplier;
+        } else if (orderType == FulfilmentLib.EXCLUSIVE_LIMIT_ORDER) {
+            if (contextLength != 37) revert FulfilmentLib.InvalidContextDataLength();
+            uint32 startTime;
+            (exclusiveFor, startTime) = FulfilmentLib.getExclusiveLimitOrderData(context);
+            if (exclusiveFor == bytes32(0)) revert ZeroValue();
+            exclusiveUntil = startTime;
+        } else if (orderType == FULLY_EXCLUSIVE_ORDER) {
+            if (contextLength != 33) revert FulfilmentLib.InvalidContextDataLength();
+            exclusiveFor = bytes32(context[1:33]);
+            if (exclusiveFor == bytes32(0)) revert ZeroValue();
+            exclusiveUntil = type(uint256).max;
+        } else {
+            revert NotImplemented();
         }
-        return multiplier != 0 ? multiplier : DEFAULT_COLLATERAL_MULTIPLIER;
     }
 
     //--- Bitcoin Helpers ---//
@@ -352,17 +406,19 @@ contract BitcoinOracle is BaseInputOracle {
         // valid block.
         bytes32 blockHash = _getBlockHash(blockNum);
 
-        bytes memory txOutScript;
+        bytes calldata txOutScript;
         if (embeddedData.length > 0) {
             // This function validates that blockHash == hash(inclusionProof.blockHeader);
             // Fails if txOutIx + 1 does not exist.
-            bytes memory nextOutputScript;
+            bytes calldata nextOutputScript;
             (sats, txOutScript, nextOutputScript) = BtcProof.validateTxData(blockHash, inclusionProof, txOutIndex);
-            if (!BtcProof.compareScripts(outputScript, txOutScript)) revert ScriptMismatch(outputScript, txOutScript);
+            if (!BtcProof.compareScriptsCM(txOutScript, outputScript)) {
+                revert ScriptMismatch(outputScript, txOutScript);
+            }
 
             // Get the expected op_return script: OP_RETURN | PUSH_(embeddedData.length) | embeddedData
             bytes memory opReturnData = BtcScript.embedOpReturn(embeddedData);
-            if (!BtcProof.compareScripts(opReturnData, nextOutputScript)) {
+            if (!BtcProof.compareScriptsCM(nextOutputScript, opReturnData)) {
                 revert ScriptMismatch(opReturnData, nextOutputScript);
             }
             return sats;
@@ -370,11 +426,13 @@ contract BitcoinOracle is BaseInputOracle {
 
         // This function validates that blockHash == hash(inclusionProof.blockHeader);
         (sats, txOutScript) = BtcProof.validateTx(blockHash, inclusionProof, txOutIndex);
-        if (!BtcProof.compareScripts(outputScript, txOutScript)) revert ScriptMismatch(outputScript, txOutScript);
+        if (!BtcProof.compareScriptsCM(txOutScript, outputScript)) revert ScriptMismatch(outputScript, txOutScript);
     }
 
     /**
      * @notice Verifies an output to have been paid on Bitcoin.
+     * @dev A fill timestamped before the end of the output's exclusivity is credited to exclusiveFor. No claim is
+     * resolved. Every other fill is credited to the claimed solver.
      * @param orderId Input chain order identifier.
      * @param output Output to prove has been filled.
      * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
@@ -403,7 +461,24 @@ contract BitcoinOracle is BaseInputOracle {
         );
         if (sats != output.amount) revert BadAmount(); // Exact amount is checked to protect against "double spends".
 
-        bytes32 solver = _resolveClaimed(timestamp, orderId, output);
+        (, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
+        bytes32 solver;
+        if (timestamp < exclusiveUntil) {
+            // The claim of an open output validates its order and output. Nothing has validated them here. If the
+            // output has opened and been claimed since the fill, that claim is left as it is.
+            if (orderId == bytes32(0)) revert ZeroValue();
+            OutputVerificationLib._isThisChain(output.chainId);
+            OutputVerificationLib._isThisOutputSettler(output.settler);
+            solver = exclusiveFor;
+            if (exclusiveUntil != type(uint256).max) {
+                // The output opens at exclusiveUntil. Take its claim, if nobody has, so that it cannot be claimed
+                // after it has been proven filled. No collateral is tied to a claim without a claimant.
+                ClaimedOrder storage claimedOrder = _claimedOrder[orderId][_outputIdentifier(output)];
+                if (claimedOrder.solver == bytes32(0)) claimedOrder.solver = exclusiveFor;
+            }
+        } else {
+            solver = _resolveClaimed(timestamp, orderId, output);
+        }
 
         bytes32 fillDescriptionHash =
             MandateOutputEncodingLib.hashFillDescription(solver, orderId, uint32(timestamp), output);
@@ -480,6 +555,8 @@ contract BitcoinOracle is BaseInputOracle {
      * into the past beyond what _validateTimestamp would ordinary allow.
      * The purpose is to protect against slow block mining. Even if it took days to mine 1 block for a transaction,
      * it would still be possible to include the proof with a valid time. (assuming the oracle period isn't over yet).
+     * An exclusive output can only be verified through this function if both blocks are timestamped after the end
+     * of its exclusivity: whoever submitted the proof could otherwise choose on which side of it a payment falls.
      * @param orderId Input chain order identifier.
      * @param output Output to prove has been filled.
      * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
@@ -495,6 +572,14 @@ contract BitcoinOracle is BaseInputOracle {
         uint256 txOutIndex,
         bytes calldata previousBlockHeader
     ) external {
+        (, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
+        if (exclusiveUntil != 0) {
+            // Neither header is authenticated yet: a header that is not the one it claims to be fails below.
+            if (
+                _getTimestampOfBlock(previousBlockHeader) < exclusiveUntil
+                    || _getTimestampOfBlock(inclusionProof.blockHeader) < exclusiveUntil
+            ) revert ExclusiveTo(exclusiveFor);
+        }
         _verifyAttachTimestamp(orderId, output, blockNum, inclusionProof, txOutIndex, previousBlockHeader);
     }
 
@@ -552,6 +637,7 @@ contract BitcoinOracle is BaseInputOracle {
 
     /**
      * @notice Claims an order.
+     * @dev An exclusive output cannot be claimed before the end of its exclusivity.
      * @param solver Identifier to set as the solver.
      * @param orderId Input chain order identifier.
      * @param output The output to verify.
@@ -569,7 +655,8 @@ contract BitcoinOracle is BaseInputOracle {
         bytes32 outputId = _outputIdentifier(output);
         ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
         if (claimedOrder.solver != bytes32(0)) revert AlreadyClaimed(claimedOrder.solver);
-        uint256 multiplier = _readMultiplier(output.context);
+        (uint256 multiplier, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
+        if (block.timestamp < exclusiveUntil) revert ExclusiveTo(exclusiveFor);
 
         claimedOrder.solver = solver;
         claimedOrder.claimTimestamp = uint32(block.timestamp);
