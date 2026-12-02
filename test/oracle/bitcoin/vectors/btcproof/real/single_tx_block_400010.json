@@ -1,0 +1,37 @@
+{
+ "name": "single_tx_block_400010",
+ "kind": "real",
+ "why": "Block with a single transaction (its coinbase): the Merkle root is the txid and the proof is empty.",
+ "height": 400010,
+ "blockHash": "0x000000000000000000164df419ffb4dfb9dcfedd607b6cf4ee72060de9e78872",
+ "blockHeader": "0x04000000f09ad5c3bdf617d234fbcaea4505936f8911d4e50c64cd03000000000000000003cc008d79329d84c30c43cfe54b05ad79c730dc7a5fe36f01307db3e6f64c334f43cf569fb9061836edd95b",
+ "merkleRoot": "0x334cf6e6b37d30016fe35f7adc30c779ad054be5cf430cc3849d32798d00cc03",
+ "blockTxCount": 1,
+ "txId": "0x334cf6e6b37d30016fe35f7adc30c779ad054be5cf430cc3849d32798d00cc03",
+ "txIndex": 0,
+ "depth": 0,
+ "siblings": [],
+ "txMerkleProof": "0x",
+ "rawTx": "0x01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff2a038a1a061d4d696e656420627920416e74506f6f6c20626a3514a7ee6a2056cf434fd60f0000914a0000ffffffff0100f90295000000001976a9149524440a5b54cca9c46ef277c34739e9b521856d88ac00000000",
+ "rawTxLength": 127,
+ "segwit": false,
+ "version": 1,
+ "locktime": 0,
+ "nInputs": 1,
+ "nOutputs": 1,
+ "outputIndexes": [
+  0
+ ],
+ "outputs": [
+  {
+   "index": 0,
+   "value": 2500000000,
+   "script": "0x76a9149524440a5b54cca9c46ef277c34739e9b521856d88ac",
+   "type": "p2pkh",
+   "hasNext": false
+  }
+ ],
+ "tagged": [],
+ "lastPayment": [],
+ "expect": "accept"
+}
