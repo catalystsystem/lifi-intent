@@ -4,6 +4,10 @@ pragma solidity >=0.8.0;
 import { Endian } from "../Endian.sol";
 import { BitcoinTx, BitcoinTxIn, BitcoinTxOut, BtcTxProof } from "../interfaces/BtcStructs.sol";
 
+// Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/library/BtcProof.sol at
+// ae79b558a7801235dfcef91db431082f67073ca5, formatted with this repository's forge fmt. Change it there first, then
+// vendor the new revision.
+
 error TxMerkleRootMismatch(bytes32 blockTxRoot, bytes32 txRoot);
 error ScriptMismatch(bytes expected, bytes actual);
 error AmountMismatch(uint256 txoSats, uint256 expected);
@@ -21,8 +25,11 @@ error InvalidMerkleNodePair(uint256, bytes32, bytes32);
 // BtcProof provides functions to prove things about Bitcoin transactions.
 // Verifies merkle inclusion proofs, transaction IDs, and payment details.
 library BtcProof {
+    /// @dev The most a transaction output can hold: 21 million BTC, in sats.
+    uint256 private constant MAX_MONEY = 21_000_000 * 100_000_000;
+
     /**
-     * @dev Validates that a given payment appears under a given block hash.
+     * @dev Validates that a given transaction appears under a given block hash.
      *
      * This verifies all of the following:
      * 2. Raw transaction hashes to the given transaction ID.
@@ -30,14 +37,14 @@ library BtcProof {
      * 4. Transaction root is part of the block header.
      * 5. Block header hashes to a given block hash.
      *
-     * The caller must separately verify that the block hash is in the chain.
+     * The caller must separately verify that the block hash is in the chain, and read the raw transaction.
      *
-     * Always returns true or reverts with a descriptive reason.
+     * Reverts with a descriptive reason unless all hold.
      */
     function subValidate(
         bytes32 blockHash,
         BtcTxProof calldata txProof
-    ) internal pure returns (BitcoinTx memory parsedTx) {
+    ) internal view {
         // 5. Block header to block hash
 
         bytes calldata proofBlockHeader = txProof.blockHeader;
@@ -54,12 +61,10 @@ library BtcProof {
         bytes32 rawTxId = getTxID(rawTx);
         if (rawTxId != txProof.txId) revert TxIDMismatch(rawTxId, txProof.txId);
 
-        // Parse raw transaction for further validation.
-        parsedTx = parseBitcoinTx(rawTx);
-
-        // Check if format is valid
-        if (!parsedTx.validFormat) revert InvalidFormat();
-        return parsedTx;
+        // A node of the tree hashes 64 bytes as a transaction ID does: 64 bytes that hash to the ID may be 2 nodes
+        // from higher up the tree rather than a transaction. What is given up is a transaction whose output script
+        // is at most 4 bytes, pay-to-anchor for one: it can not be proven.
+        if (rawTx.length == 64) revert InvalidFormat();
     }
 
     /**
@@ -70,42 +75,40 @@ library BtcProof {
      *
      * The caller must separately verify that the block hash is in the chain.
      *
-     * Always returns true or reverts with a descriptive reason.
+     * Reverts with a descriptive reason unless all hold.
+     * @return sats Value of the output.
+     * @return outputScript Script of the output: a slice of txProof.rawTx.
      */
     function validateTx(
         bytes32 blockHash,
         BtcTxProof calldata txProof,
         uint256 txOutIx
-    ) internal pure returns (uint256 sats, bytes memory outputScript) {
+    ) internal view returns (uint256 sats, bytes calldata outputScript) {
+        subValidate(blockHash, txProof);
         // 1. Finally, validate raw transaction and get relevant values.
-        BitcoinTx memory parsedTx = subValidate(blockHash, txProof);
-        BitcoinTxOut memory txo = parsedTx.outputs[txOutIx];
-
-        outputScript = txo.script;
-        sats = txo.valueSats;
+        (sats, outputScript,,) = readOutput(txProof.rawTx, txOutIx);
     }
 
     /**
      * @dev Fork of validateTx that also returns the output script of the next output.
      * Will revert if no output exists after the specific output (for sats / output script).
-     * @param returnScript Note that this may not actually be a return script. Please validate that the
-     * structure is correct.
+     * @return sats Value of the output.
+     * @return outputScript Script of the output: a slice of txProof.rawTx.
+     * @return returnScript Script of the next output: a slice of txProof.rawTx. Note that this may not actually be
+     * a return script. Please validate that the structure is correct.
      */
     function validateTxData(
         bytes32 blockHash,
         BtcTxProof calldata txProof,
         uint256 txOutIx
-    ) internal pure returns (uint256 sats, bytes memory outputScript, bytes memory returnScript) {
+    ) internal view returns (uint256 sats, bytes calldata outputScript, bytes calldata returnScript) {
+        subValidate(blockHash, txProof);
         // 1. Finally, validate raw transaction and get relevant values.
-        BitcoinTx memory parsedTx = subValidate(blockHash, txProof);
-        BitcoinTxOut memory txo = parsedTx.outputs[txOutIx];
-
-        outputScript = txo.script;
-        sats = txo.valueSats;
+        uint256 nOutputs;
+        (sats, outputScript, returnScript, nOutputs) = readOutput(txProof.rawTx, txOutIx);
         unchecked {
-            // Load the return script from the next output of the transaction.
-            // If there is no next output, this will fail.
-            returnScript = parsedTx.outputs[txOutIx + 1].script;
+            // readOutput has checked that txOutIx is less than nOutputs. If there is no next output, this fails.
+            if (txOutIx + 1 == nOutputs) _outOfBounds();
         }
     }
 
@@ -126,10 +129,13 @@ library BtcProof {
         uint32 txInPrevTxIndex,
         bytes calldata outputScript,
         uint256 satoshisExpected
-    ) internal pure returns (bool) {
+    ) internal view returns (bool) {
+        subValidate(blockHash, txProof);
         // 1. Finally, validate raw transaction correctly transfers the ordinal(s).
         // Parse transaction
-        BitcoinTx memory parsedTx = subValidate(blockHash, txProof);
+        BitcoinTx memory parsedTx = parseBitcoinTx(txProof.rawTx);
+        // Check if format is valid
+        if (!parsedTx.validFormat) revert InvalidFormat();
         BitcoinTxIn memory txInput = parsedTx.inputs[0];
         // Check if correct input transaction is used.
         if (txInId != txInput.prevTxID) revert InvalidTxInHash(txInId, txInput.prevTxID);
@@ -149,36 +155,40 @@ library BtcProof {
     }
 
     /**
-     * @dev Compare 2 scripts, if they are less than 32 bytes directly compare otherwise by hash.
+     * @dev Compare 2 scripts. Lengths must match: bytes32 casts zero-pad, so a script with trailing zero bytes would
+     * otherwise equal its prefix. Scripts of at most 32 bytes are compared directly, longer ones by hash.
      */
     function compareScriptsCC(
         bytes calldata a,
         bytes calldata b
     ) internal pure returns (bool) {
-        if (a.length <= 32 && b.length <= 32) return bytes32(a) == bytes32(b);
-        else return keccak256(a) == keccak256(b);
+        if (a.length != b.length) return false;
+        if (a.length <= 32) return bytes32(a) == bytes32(b);
+        return keccak256(a) == keccak256(b);
     }
 
     /**
-     * @dev Compare 2 scripts, if they are less than 32 bytes directly compare otherwise by hash.
+     * @dev Memory variant of {compareScriptsCC}.
      */
     function compareScripts(
         bytes memory a,
         bytes memory b
     ) internal pure returns (bool) {
-        if (a.length <= 32 && b.length <= 32) return bytes32(a) == bytes32(b);
-        else return keccak256(a) == keccak256(b);
+        if (a.length != b.length) return false;
+        if (a.length <= 32) return bytes32(a) == bytes32(b);
+        return keccak256(a) == keccak256(b);
     }
 
     /**
-     * @dev Compare 2 scripts, if they are less than 32 bytes directly compare otherwise by hash.
+     * @dev Calldata/memory variant of {compareScriptsCC}.
      */
     function compareScriptsCM(
         bytes calldata a,
         bytes memory b
     ) internal pure returns (bool) {
-        if (a.length <= 32 && b.length <= 32) return bytes32(a) == bytes32(b);
-        else return keccak256(a) == keccak256(b);
+        if (a.length != b.length) return false;
+        if (a.length <= 32) return bytes32(a) == bytes32(b);
+        return keccak256(a) == keccak256(b);
     }
 
     /**
@@ -207,46 +217,91 @@ library BtcProof {
 
     /**
      * @dev Recomputes the transactions root given a merkle proof.
-     * If 2 nodes together (64 bytes) makes a validly formatted transaction, then the merkle proof
-     * cannot be verified. If these nodes are at the top of the tree, the merkle tree is entirely invalid.
-     * However, this is not an issue since in just the first 5 bytes, only 1-3 valid combinations exists
-     * (0x0100000001-0x0300000001)
-     * That means that only 3 in 1099511627775 nodes will be able to continue beyond the first check.
-     * Every block contains less than 5000 transactions, 5000*6*24*365*3/1099511627775 = 0.07%.
-     * So each year there is 0.07% chance that a single node may accidentally be invalided by just a single check of the
-     * first 5 bytes. There are even further restrictions so the chance that 2 random nodes combine to from to make a
-     * valid transaction is not important. (for example, 1 more varInt needs to be 01 or 00, and 2 varints needs to sum
-     * to less than 8)
-     * These 2 contains adds 127755 invalid options so the total is 3/140468108006395125 => ≈0% chance
+     *
+     * A node of the tree is the hash of 64 bytes, and so is the id of a transaction of 64 bytes. Whoever gets such a
+     * transaction into a block can present its second half as the id of a transaction that was never made, one level
+     * below the real tree: this function does not know the depth of the tree. No pair of nodes on the path may
+     * therefore read as a transaction of 64 bytes, see {isTransaction64}.
      */
     function getTxMerkleRoot(
         bytes32 txId,
         uint256 txIndex,
         bytes calldata siblings
-    ) internal pure returns (bytes32) {
+    ) internal view returns (bytes32 ret) {
         unchecked {
-            bytes32 ret = bytes32(Endian.reverse256(uint256(txId)));
-            uint256 len = siblings.length / 32;
 
-            // This merkle calculation is vulnerable to an attack where a transaction is converted into a leaf.
-            // this is possible because it is possible to create a valid 64 bytes (2*32 bytes) transaction and
-            // leaves are hashes with the same algorithm as nodes.
-            //
-            for (uint256 i = 0; i < len; ++i) {
+            ret = bytes32(Endian.reverse256(uint256(txId)));
+            // A sibling is 32 bytes.
+            uint256 end = siblings.length & ~uint256(31);
+
+            for (uint256 i = 0; i < end; i += 32) {
                 bytes32 s;
                 assembly ("memory-safe") {
-                    // uint256(bytes32(siblings[i * 32:(i + 1) * 32]))
-                    s := calldataload(add(siblings.offset, mul(i, 32))) // i is small.
+                    s := calldataload(add(siblings.offset, i))
                 }
                 s = bytes32(Endian.reverse256(uint256(s)));
-                bytes memory pair = txIndex & 1 == 0 ? abi.encodePacked(ret, s) : abi.encodePacked(s, ret);
-                // Check if the pair is a valid transaction:
-                if (checkIfBitcoinTransaction(pair)) revert InvalidMerkleNodePair(txIndex, ret, s);
-                ret = doubleSha(pair);
+
+                // The first condition of isTransaction64 turns away 255 of 256 pairs: only the rest is checked in full.
+                bool suspect;
+                bytes32 parent;
+                assembly ("memory-safe") {
+                    // The pair goes to scratch space. At an odd index ret is the right node.
+                    let odd := and(txIndex, 1)
+                    mstore(shl(5, odd), ret)
+                    mstore(shl(5, xor(odd, 1)), s)
+                    suspect := eq(byte(4, mload(0x00)), 1)
+                    // sha256(sha256(left | right)), through the precompile at address 2. An address without code
+                    // answers a call with nothing, which must not leave half of the pair standing as its hash.
+                    if iszero(and(eq(returndatasize(), 0x20), staticcall(gas(), 2, 0x00, 0x40, 0x00, 0x20))) {
+                        revert(0, 0)
+                    }
+                    if iszero(and(eq(returndatasize(), 0x20), staticcall(gas(), 2, 0x00, 0x20, 0x00, 0x20))) {
+                        revert(0, 0)
+                    }
+                    parent := mload(0x00)
+                }
+                if (suspect) {
+                    (bytes32 left, bytes32 right) = txIndex & 1 == 0 ? (ret, s) : (s, ret);
+                    if (isTransaction64(left, right)) revert InvalidMerkleNodePair(txIndex, ret, s);
+                }
+                ret = parent;
                 txIndex = txIndex >> 1;
             }
             if (txIndex != 0) revert TxIndexNot0(txIndex);
-            return ret;
+        }
+    }
+
+    /**
+     * @notice Whether 2 nodes of the tree, taken together, read as a transaction of 64 bytes.
+     * @dev A transaction that is 64 bytes without its witness and that consensus accepts has exactly 1 input and 1
+     * output: none of either is invalid and 2 of either do not fit. Its signature script of k bytes and its output
+     * script then add up to 4 bytes:
+     *
+     * version (4) | 01 | previous output (36) | k | signature script (k) | sequence (4) | 01 | value (8) | 4 - k |
+     * output script (4 - k) | locktime (4)
+     *
+     * The version is not looked at: consensus accepts any. The value is, an output above 21 million BTC being
+     * invalid. 2 honest nodes read as such a transaction once in about 7.5 * 10^12 pairs (5 * 2^-32 for the 4 count
+     * and length bytes, 2^-13 for the value). The transactions under them can then not be proven.
+     * @param left The left node, in the byte order it is hashed in: bytes 0 to 31.
+     * @param right The right node, in the byte order it is hashed in: bytes 32 to 63.
+     */
+    function isTransaction64(
+        bytes32 left,
+        bytes32 right
+    ) internal pure returns (bool) {
+        // Byte 4: number of inputs.
+        if (left[4] != 0x01) return false;
+        // Byte 41: length of the signature script.
+        uint256 k = uint8(right[9]);
+        if (k > 4) return false;
+        unchecked {
+            // Byte 46 + k: number of outputs.
+            if (right[14 + k] != 0x01) return false;
+            // Byte 55 + k: length of the output script.
+            if (uint8(right[23 + k]) != 4 - k) return false;
+            // Bytes 47 + k to 54 + k: value of the output, little-endian.
+            return Endian.reverse64(uint64(uint256(right) >> (8 * (9 - k)))) <= MAX_MONEY;
         }
     }
 
@@ -285,8 +340,10 @@ library BtcProof {
         // Some people may try to make the varint fail but that isn't a valid Bitcoin transaction.
         // as such, it is already invalid.
         unchecked {
+
             ret.version = Endian.reverse32(uint32(bytes4(rawTx[0:4])));
-            if (ret.version < 1 || ret.version > 2) return ret; // invalid version
+            // Versions 1 to 3 are the ones Bitcoin Core relays. 3 is TRUC (BIP 431), serialized like 1 and 2.
+            if (ret.version < 1 || ret.version > 3) return ret; // invalid version
 
             // Read transaction inputs
             uint256 offset = 4;
@@ -328,63 +385,78 @@ library BtcProof {
     }
 
     /**
-     * @notice Checks if bytes may be a Bitcoin transaction.
-     * If at any point
-     * @dev Returns false if rawTx is less than 56.
-     * If this needs to be used to verify transaction larger than 64 bytes, please recheck every single line.
-     * For example, it is assumed that varints can't be larger than 0xfe == 256.
+     * @dev Reads 1 output of a HASH-SERIALIZED Bitcoin transaction, and the script of the output after it, without
+     *      building the transaction in memory as parseBitcoinTx does.
+     *
+     *      The format is checked as parseBitcoinTx checks it: the version is 1 to 3 and the inputs, the outputs
+     *      and the locktime are all there is. The inputs are skipped and every output is walked. As there, this
+     *      should only be done on verified transactions: other bytes revert, not always with InvalidFormat.
+     *
+     *      Reverts as an array access out of bounds does if there is no output at txOutIx.
+     * @param rawTx Transaction, serialized without flags and witnesses.
+     * @param txOutIx Index of the output to read.
+     * @return sats Value of the output.
+     * @return script Script of the output: a slice of rawTx.
+     * @return nextScript Script of the output at txOutIx + 1: a slice of rawTx. Empty if that is not less than
+     *         nOutputs.
+     * @return nOutputs Number of outputs of the transaction.
      */
-    function checkIfBitcoinTransaction(
-        bytes memory rawTx
-    ) internal pure returns (bool) {
-        uint256 size = rawTx.length;
-        if (size < 56) return false;
+    function readOutput(
+        bytes calldata rawTx,
+        uint256 txOutIx
+    ) internal pure returns (uint256 sats, bytes calldata script, bytes calldata nextScript, uint256 nOutputs) {
+        // The offset only grows by what is read from rawTx, at most 2^64 a time: it does not overflow, and what it
+        // runs past the end by is caught by the next read or by the final check.
+        unchecked {
 
-        uint256 version = uint8(bytes1(rawTx[0]));
-        if (version < 1 || version > 2) return false; // invalid version
-        // Then check that the next 3 bytes are 0.
-        if (bytes1(rawTx[1]) != bytes1(0)) return false;
-        if (bytes1(rawTx[2]) != bytes1(0)) return false;
-        if (bytes1(rawTx[3]) != bytes1(0)) return false;
-        // We need to read the next varint. Importantly,
-        // if the varint is larger than 1 byte (>= 0xfd) then we can instant disqualify it.
-        uint256 nInputs = uint8(bytes1(rawTx[4]));
-        uint256 offset = 5;
-        // Each transaction adds at least 41 bytes. Let check if there is space.
-        if (nInputs * (32 + 4 + 4 + 1) + offset > size) return false;
+            uint32 version = Endian.reverse32(uint32(bytes4(rawTx[0:4])));
+            if (version < 1 || version > 3) revert InvalidFormat();
 
-        // We need to check if the input(s) is valid. Sadly, a lot of these bytes
-        // can be pretty much anything.
-        for (uint256 i = 0; i < nInputs; ++i) {
-            // prevTxID doesn't matter.
-            offset += 32;
-            // prevTxIndex doesn't matter.
-            offset += 4;
-            // Like previously, if the varint is larger than 1 byte (>= 0xfd) we can instantly disqualify it.
-            uint256 nInScriptBytes = uint8(bytes1(rawTx[offset]));
-            if (nInScriptBytes + offset > size) return false;
-            offset += nInScriptBytes + 1; // (+1 from varInt)
-            // seqNo doesn't matter
-            offset += 4;
+            // Skip the transaction inputs
+            uint256 offset = 4;
+            uint256 nInputs;
+            uint256 nScriptBytes;
+            (nInputs, offset) = readVarInt(rawTx, offset);
+            for (uint256 i = 0; i < nInputs; ++i) {
+                // 32 bytes of previous transaction ID and 4 of its output index, then the script.
+                (nScriptBytes, offset) = readVarInt(rawTx, offset + 36);
+                // The script and 4 bytes of sequence number.
+                offset += nScriptBytes + 4;
+            }
+
+            // Walk the transaction outputs
+            script = rawTx[0:0];
+            nextScript = rawTx[0:0];
+            (nOutputs, offset) = readVarInt(rawTx, offset);
+            for (uint256 i = 0; i < nOutputs; ++i) {
+                // 8 bytes of value, then the script.
+                uint256 valueOffset = offset;
+                (nScriptBytes, offset) = readVarInt(rawTx, offset + 8);
+                if (i == txOutIx) {
+                    sats = Endian.reverse64(uint64(bytes8(rawTx[valueOffset:valueOffset + 8])));
+                    script = rawTx[offset:offset + nScriptBytes];
+                } else if (i != 0 && i - 1 == txOutIx) {
+                    nextScript = rawTx[offset:offset + nScriptBytes];
+                }
+                offset += nScriptBytes;
+            }
+
+            // Finally the locktime, the last four bytes in the tx.
+            if (offset + 4 != rawTx.length) revert InvalidFormat();
+
+            if (txOutIx >= nOutputs) _outOfBounds();
         }
+    }
 
-        // varInt again.
-        uint256 nOutputs = uint8(bytes1(rawTx[offset]));
-        if (nOutputs * (8 + 1) + offset > size) return false;
-        offset += 1;
-        for (uint256 i = 0; i < nOutputs; ++i) {
-            // valueSats doesn't matter
-            offset += 8;
-            // varInt again.
-            uint256 nOutScriptBytes = uint8(bytes1(rawTx[offset]));
-            if (nOutScriptBytes + offset > size) return false;
-            offset += nOutScriptBytes + 1; // (+1 from varInt)
+    /**
+     * @dev Reverts as an array access out of bounds does: Panic(0x32).
+     */
+    function _outOfBounds() private pure {
+        assembly ("memory-safe") {
+            mstore(0x00, 0x4e487b71) // Panic(uint256)
+            mstore(0x20, 0x32)
+            revert(0x1c, 0x24)
         }
-
-        // Finally, read locktime, the last four bytes in the tx.
-        offset += 4;
-        if (offset != size) return false;
-        return true;
     }
 
     /**
@@ -396,6 +468,7 @@ library BtcProof {
     ) internal pure returns (uint256 val, uint256 newOffset) {
         // The offset is bounded in size.
         unchecked {
+
             uint8 pivot = uint8(buf[offset]);
             if (pivot < 0xfd) {
                 val = pivot;

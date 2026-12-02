@@ -352,17 +352,17 @@ contract BitcoinOracle is BaseInputOracle {
         // valid block.
         bytes32 blockHash = _getBlockHash(blockNum);
 
-        bytes memory txOutScript;
+        bytes calldata txOutScript;
         if (embeddedData.length > 0) {
             // This function validates that blockHash == hash(inclusionProof.blockHeader);
             // Fails if txOutIx + 1 does not exist.
-            bytes memory nextOutputScript;
+            bytes calldata nextOutputScript;
             (sats, txOutScript, nextOutputScript) = BtcProof.validateTxData(blockHash, inclusionProof, txOutIndex);
-            if (!BtcProof.compareScripts(outputScript, txOutScript)) revert ScriptMismatch(outputScript, txOutScript);
+            if (!BtcProof.compareScriptsCM(txOutScript, outputScript)) revert ScriptMismatch(outputScript, txOutScript);
 
             // Get the expected op_return script: OP_RETURN | PUSH_(embeddedData.length) | embeddedData
             bytes memory opReturnData = BtcScript.embedOpReturn(embeddedData);
-            if (!BtcProof.compareScripts(opReturnData, nextOutputScript)) {
+            if (!BtcProof.compareScriptsCM(nextOutputScript, opReturnData)) {
                 revert ScriptMismatch(opReturnData, nextOutputScript);
             }
             return sats;
@@ -370,7 +370,7 @@ contract BitcoinOracle is BaseInputOracle {
 
         // This function validates that blockHash == hash(inclusionProof.blockHeader);
         (sats, txOutScript) = BtcProof.validateTx(blockHash, inclusionProof, txOutIndex);
-        if (!BtcProof.compareScripts(outputScript, txOutScript)) revert ScriptMismatch(outputScript, txOutScript);
+        if (!BtcProof.compareScriptsCM(txOutScript, outputScript)) revert ScriptMismatch(outputScript, txOutScript);
     }
 
     /**
