@@ -27,7 +27,8 @@ contract BtcPrismMainnetTest is Test {
 
     /**
      * @dev The first and last header of every period up to the retarget at 977760. Proof of work shows each header's
-     * nBits are mainnet's, and getNextBits must reproduce every one of the 485 retargets. This includes the only
+     * nBits are mainnet's, and computeNextDifficultyBits must reproduce every one of the 485 retargets. This includes
+     * the only
      * clamped one (68544), every compact exponent change, and the powLimit cap of the early periods.
      */
     function test_every_mainnet_retarget() external {
@@ -39,12 +40,14 @@ contract BtcPrismMainnetTest is Test {
         BtcPrism prism = new BtcPrism(2017, bytes32(uint256(1)), 1, hex"ffff001d", 1, true);
         for (uint256 i = 0; i < 2 * retargets + 1; ++i) {
             bytes memory header = _header(headers, i);
-            assertLe(uint256(_hash(header)), prism.getTarget(_bits(header)), "proof of work");
+            assertLe(uint256(_hash(header)), prism.targetFromBits(_bits(header)), "proof of work");
             if (i % 2 == 1) assertEq(_bits(header), _bits(_header(headers, i - 1)), "one nBits per period");
             if (i % 2 == 0 && i > 0) {
                 bytes memory first = _header(headers, i - 2);
                 bytes memory last = _header(headers, i - 1);
-                assertEq(prism.getNextBits(_bits(first), _time(first), _time(last)), _bits(header), "retarget");
+                assertEq(
+                    prism.computeNextDifficultyBits(_bits(first), _time(first), _time(last)), _bits(header), "retarget"
+                );
             }
         }
     }
@@ -163,7 +166,7 @@ contract BtcPrismMainnetTest is Test {
         (bytes4 bits, uint32 start, uint32 end) = prism.periods(nextRetarget / PERIOD - 1);
         if (end == 0) end = _time(_header(headers, nextRetarget - 1 - anchorHeight));
         bytes memory nextFirst = _header(headers, nextRetarget - anchorHeight);
-        assertNotEq(prism.getNextBits(bits, start, end), _bits(nextFirst), "stale nBits differ");
+        assertNotEq(prism.computeNextDifficultyBits(bits, start, end), _bits(nextFirst), "stale nBits differ");
     }
 
     function _deploy(

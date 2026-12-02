@@ -5,7 +5,7 @@ import { Endian } from "./Endian.sol";
 import "./interfaces/IBtcPrism.sol";
 
 // Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/BtcPrism.sol at
-// 25fabbc0faf225d321d1d2087a6920a833928949, formatted with this repository's forge fmt. Change it there first, then
+// 32d4459624486fe453d32facd61d126baf4a4049, formatted with this repository's forge fmt. Change it there first, then
 // vendor the new revision.
 
 // BtcPrism lets you prove that a Bitcoin transaction executed, on Ethereum. It
@@ -89,7 +89,7 @@ contract BtcPrism is IBtcPrism {
         require(_blockHeight > 2016); // Is needed for unchecked math.
 
         {
-            uint256 target = getTarget(_bits);
+            uint256 target = targetFromBits(_bits);
             if (target == 0 || uint256(_blockHash) > target) revert HashAboveTarget();
         }
 
@@ -173,7 +173,7 @@ contract BtcPrism is IBtcPrism {
                 if (newPeriod == oldPeriod) {
                     // the old canonical chain is past the retarget
                     // we cannot compare length, we must compare total work
-                    oldWork = getWorkInPeriod(oldPeriod, latestBlockHeight);
+                    oldWork = _workInPeriodUpTo(oldPeriod, latestBlockHeight);
                 } else {
                     // the old canonical chain is before the retarget
                     require(oldPeriod == parentPeriod);
@@ -188,7 +188,8 @@ contract BtcPrism is IBtcPrism {
                 // unchecked: This might overflow if numheaders = type(uint256).max - type(uint256).max/2016. But that
                 // is such a massive number that it is not going to overflow.
                 uint256 blockNum = blockHeight + i;
-                bool changed = submitBlock(blockNum, blockHeaders[80 * i:80 * (i + 1)]); // unchecked: Overflows if
+                bool changed = _verifyAndStoreHeader(blockNum, blockHeaders[80 * i:80 * (i + 1)]); // unchecked:
+                // Overflows if
                 // blockHeaders.length == type(uint256).max.
                 if (changed && blockNum <= latestBlockHeight) ++nReorg;
             }
@@ -201,7 +202,7 @@ contract BtcPrism is IBtcPrism {
                 // numHeaders*80 is bounded by type(uint256).max
                 uint32 newDifficultyBits = Endian.reverse32(uint32(bytes4(lastHeader[72:76])));
 
-                uint256 newWork = getWorkInPeriod(newPeriod, newHeight);
+                uint256 newWork = _workInPeriodUpTo(newPeriod, newHeight);
                 if (newWork <= oldWork) revert InsufficientTotalDifficulty();
 
                 // erase any block hashes above newHeight, now invalidated.
@@ -232,13 +233,13 @@ contract BtcPrism is IBtcPrism {
         }
     }
 
-    function getWorkInPeriod(
+    function _workInPeriodUpTo(
         uint256 period,
         uint256 height
     ) private view returns (uint256) {
         unchecked {
 
-            uint256 target = getTarget(periods[period].bits);
+            uint256 target = targetFromBits(periods[period].bits);
             // unchecked: The maximum target is around 2^224 < 2**256
             // ~target / (target + 1) is type(uint256).max if target == 0
             // but target > 1 => ~target / (target + 1) < type(uint256).max
@@ -258,7 +259,7 @@ contract BtcPrism is IBtcPrism {
     /**
      * @return changed whether the hash stored in the block's slot changed.
      */
-    function submitBlock(
+    function _verifyAndStoreHeader(
         uint256 blockHeight,
         bytes calldata blockHeader
     ) private returns (bool changed) {
@@ -285,8 +286,8 @@ contract BtcPrism is IBtcPrism {
 
             // verify proof-of-work
             bytes4 bits = bytes4(blockHeader[72:76]);
-            // Bitcoin Core's CheckProofOfWork. getTarget is 0 for nBits Core rejects.
-            uint256 target = getTarget(bits);
+            // Bitcoin Core's CheckProofOfWork. targetFromBits is 0 for nBits Core rejects.
+            uint256 target = targetFromBits(bits);
             if (target == 0 || blockHashNum > target) revert HashAboveTarget();
 
             uint256 period = blockHeight / 2016;
@@ -296,9 +297,12 @@ contract BtcPrism is IBtcPrism {
                 // https://blog.lopp.net/the-block-storms-of-bitcoins-testnet/
                 if (!isTestnet) {
                     Period memory last = periods[period - 1]; // blockHeight > 2016 => period >= 1
-                    // getNextBits clamps, so it would turn a missing (zero) timestamp into plausible bits.
+                    // computeNextDifficultyBits clamps, so it would turn a missing (zero) timestamp into plausible
+                    // bits.
                     if (last.startTime == 0 || last.endTime == 0) revert ZeroPeriodTime();
-                    if (bits != getNextBits(last.bits, last.startTime, last.endTime)) revert WrongDifficultyBits();
+                    if (bits != computeNextDifficultyBits(last.bits, last.startTime, last.endTime)) {
+                        revert WrongDifficultyBits();
+                    }
                 }
                 periods[period] = Period({ bits: bits, startTime: _headerTime(blockHeader), endTime: 0 });
             } else {
@@ -318,8 +322,8 @@ contract BtcPrism is IBtcPrism {
      * @notice Bitcoin's CalculateNextWorkRequired: nBits (header byte order) of the period
      *          following one with the given nBits and first/last block timestamps.
      */
-    function getNextBits(
-        bytes4 lastBits,
+    function computeNextDifficultyBits(
+        bytes4 currentDifficultyBits,
         uint256 startTime,
         uint256 endTime
     ) public pure returns (bytes4) {
@@ -330,7 +334,7 @@ contract BtcPrism is IBtcPrism {
         // Core decodes the previous nBits without a range check and multiplies in wrapping 256-bit arithmetic.
         uint256 target;
         unchecked {
-            target = _setCompact(lastBits) * timespan / 1209600;
+            target = _decodeCompact(currentDifficultyBits) * timespan / 1209600;
         }
         if (target > POW_LIMIT) target = POW_LIMIT;
 
@@ -351,10 +355,10 @@ contract BtcPrism is IBtcPrism {
      * @notice Bitcoin Core's DeriveTarget: decodes nBits (header byte order) as arith_uint256::SetCompact
      *          does and returns 0 for a target Core rejects: negative, zero, overflowing or above powLimit.
      */
-    function getTarget(
+    function targetFromBits(
         bytes32 bits
     ) public pure returns (uint256 target) {
-        target = _setCompact(bits);
+        target = _decodeCompact(bits);
         // Negative or above powLimit. A shift that overflowed leaves 0 or a value above powLimit, so it is caught too.
         if (bits[2] & 0x80 != 0 || target > POW_LIMIT) return 0;
     }
@@ -363,7 +367,7 @@ contract BtcPrism is IBtcPrism {
      * @dev arith_uint256::SetCompact's value of nBits (header byte order): the sign bit is dropped and
      *       bits shifted past 256 are lost.
      */
-    function _setCompact(
+    function _decodeCompact(
         bytes32 bits
     ) private pure returns (uint256) {
         uint256 compact = Endian.reverse32(uint32(bytes4(bits)));
