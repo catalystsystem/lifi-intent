@@ -37,6 +37,7 @@ libs = ["lib"]
 skip = [
     "**/the-compact/**",
     "**/InputSettlerCompact*",
+    "**/HooklessInputSettlerCompact*",
     "**/RegisterIntent*",
     "test/**",
     "script/*.s.sol",
