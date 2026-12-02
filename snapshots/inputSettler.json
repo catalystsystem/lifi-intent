@@ -20,6 +20,8 @@
   "escrowOpenForMsgSender": "83878",
   "escrowOpenForPermit2": "125509",
   "escrowRefundOnNonFill": "51784",
+  "hooklessCompactFinalise": "151002",
+  "hooklessCompactFinaliseBySolver": "147199",
   "hooklessEscrowFinalise": "75028",
   "hooklessEscrowOpen": "94759",
   "hooklessEscrowOpenFor3009": "126229",
