@@ -1,14 +1,22 @@
 {
   "bitcoinFinaliseDispute": "63257",
   "bitcoinOPVerify": "87733",
-  "bitcoinOutputClaim": "99799",
+  "bitcoinOutputClaim": "99898",
   "bitcoinOutputDispute": "71733",
-  "bitcoinVerify": "122747",
-  "bitcoinVerifyWithEmbed": "126735",
+  "bitcoinVerify": "123051",
+  "bitcoinVerifyExclusive": "91106",
+  "bitcoinVerifyWithEmbed": "127039",
+  "chainlinkCCIPOracleReceive": "54316",
+  "chainlinkCCIPOracleSubmit": "64949",
+  "chainlinkCCIPOracleSubmitFeeToken": "117226",
   "citreaFinaliseDispute": "63257",
   "citreaOPVerify": "87733",
-  "citreaOutputClaim": "99799",
+  "citreaOutputClaim": "99898",
   "citreaOutputDispute": "71733",
-  "citreaVerify": "118003",
-  "citreaVerifyWithEmbed": "121991"
+  "citreaVerify": "118307",
+  "citreaVerifyWithEmbed": "122295",
+  "hyperlaneOracleHandle": "50296",
+  "hyperlaneOracleSubmit": "67472",
+  "hyperlaneOracleSubmitCustomHook": "67848",
+  "wormholeOracleSubmit": "42648"
 }
