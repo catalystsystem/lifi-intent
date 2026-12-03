@@ -5,17 +5,21 @@ import { Endian } from "./Endian.sol";
 import "./interfaces/IBtcPrism.sol";
 
 // Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/BtcPrism.sol at
-// 32d4459624486fe453d32facd61d126baf4a4049, formatted with this repository's forge fmt. Change it there first, then
+// a733423effb6cfcca4e788dc3c7dc81bcbf61e25, formatted with this repository's forge fmt. Change it there first, then
 // vendor the new revision.
 
 // BtcPrism lets you prove that a Bitcoin transaction executed, on Ethereum. It
 // does this by running an on-chain light client.
 //
 // Anyone can submit block headers to BtcPrism. The contract verifies
-// proof-of-work, keeping only the longest chain it has seen. As long as 50% of
-// Bitcoin hash power is honest and at least one person is running the submitter
-// script, the BtcPrism contract always reports the current canonical Bitcoin
-// chain.
+// proof-of-work, keeping only the heaviest chain it has seen. It checks headers
+// only, so the chain it reports is the canonical Bitcoin chain under these
+// assumptions:
+// - A majority of Bitcoin hash power is honest.
+// - At least one person is running the submitter script. Until the canonical
+//   branch is submitted, the contract reports the best branch it was given.
+// - Consumers wait for the number of confirmations their value at risk needs.
+// - No fork is deeper than MAX_ALLOWED_REORG blocks.
 contract BtcPrism is IBtcPrism {
     /**
      * @notice Emitted whenever the contract accepts a new heaviest chain.
@@ -38,12 +42,16 @@ contract BtcPrism is IBtcPrism {
     uint120 private latestBlockHeight;
 
     /**
-     * @notice Whether we're tracking testnet or mainnet Bitcoin.
+     * @notice Whether we're tracking testnet or mainnet Bitcoin. Testnet mode enforces no
+     *          difficulty rule: any header that meets its own nBits is accepted, and every block
+     *          of a period is weighed at the nBits stored for the period. It is for functional
+     *          testing and must never secure value.
      */
     bool public immutable isTestnet;
 
     /**
-     * @notice Store the last 2n blocks. Reorgs deeper than n are unsupported.
+     * @notice Ring buffer of 2n block hashes. getBlockHash serves the tip and the n
+     * blocks below it. Reorgs deeper than n are unsupported.
      * (For comparison, the deepest Bitcoin reorg so far was 53 blocks in Aug
      * 2010, and anything over 5 blocks would be considered catastrophic today.)
      * Storing only the last n blocks saves ~17,000 gas per block.
@@ -54,7 +62,8 @@ contract BtcPrism is IBtcPrism {
     bytes32[NUM_BLOCKS] public blockHashes;
 
     struct Period {
-        bytes4 bits; // nBits shared by every block of the period, header (little-endian) byte order
+        // nBits of the period, header (little-endian) byte order. Only on mainnet must every block carry them.
+        bytes4 bits;
         uint32 startTime; // timestamp of the period's first block (height % 2016 == 0)
         uint32 endTime; // timestamp of the period's last block (height % 2016 == 2015), 0 until stored
     }
@@ -70,13 +79,12 @@ contract BtcPrism is IBtcPrism {
      *          argument is necessary because the Bitcoin testnet does not
      *          respect the difficulty rules, so we disable block difficulty
      *          checks in order to track it.
-     *  @param _bits nBits of the anchor block itself, header byte order. On mainnet this is also
-     *         its period's. Must be a valid target the anchor hash meets, as Bitcoin Core requires
-     *         of every header.
+     *  @param _bits nBits of the anchor block, header byte order. On mainnet this is also
+     *         its period's.
      *  @param _periodStartTime timestamp of the first block of the anchor block's period.
-     *         Must be nonzero on mainnet, as must _blockTime when the anchor is the last
-     *         block of its period (height % 2016 == 2015). Must equal _blockTime on mainnet
-     *         when the anchor is the first block of its period (height % 2016 == 0).
+     *         Ignored when the anchor is that block (height % 2016 == 0): its own time is used.
+     *         Must otherwise be nonzero on mainnet, as must _blockTime when the anchor is the
+     *         last block of its period (height % 2016 == 2015).
      */
     constructor(
         uint120 _blockHeight,
@@ -88,25 +96,18 @@ contract BtcPrism is IBtcPrism {
     ) {
         require(_blockHeight > 2016); // Is needed for unchecked math.
 
-        {
-            uint256 target = targetFromBits(_bits);
-            if (target == 0 || uint256(_blockHash) > target) revert HashAboveTarget();
-        }
-
         uint256 offset = _blockHeight % 2016;
+        // The first block of a period is its own period start.
+        uint32 periodStartTime = offset == 0 ? uint32(_blockTime) : _periodStartTime;
         uint32 periodEndTime = offset == 2015 ? uint32(_blockTime) : 0;
-        if (!_isTestnet) {
-            // Mainnet computes the next retarget from these timestamps. A wrong one would
-            // make every honest retarget header fail, with no way to repair the anchor.
-            if (_periodStartTime == 0 || (offset == 2015 && periodEndTime == 0)) revert ZeroPeriodTime();
-            // The first block of a period is its own period start.
-            if (offset == 0 && _periodStartTime != uint32(_blockTime)) revert PeriodStartTimeMismatch();
-        }
+        // Mainnet computes the next retarget from these timestamps, and nothing can
+        // repair an anchor that lacks one.
+        if (!_isTestnet && (periodStartTime == 0 || (offset == 2015 && periodEndTime == 0))) revert ZeroPeriodTime();
 
         blockHashes[_blockHeight % NUM_BLOCKS] = _blockHash;
         latestBlockHeight = _blockHeight;
         latestBlockTime = _blockTime;
-        periods[_blockHeight / 2016] = Period({ bits: _bits, startTime: _periodStartTime, endTime: periodEndTime });
+        periods[_blockHeight / 2016] = Period({ bits: _bits, startTime: periodStartTime, endTime: periodEndTime });
         isTestnet = _isTestnet;
     }
 
@@ -146,9 +147,6 @@ contract BtcPrism is IBtcPrism {
         bytes calldata blockHeaders
     ) public {
         unchecked {
-
-            require(blockHeight > 2016); // Is needed for unchecked math.
-
             uint256 numHeaders = blockHeaders.length / 80;
             if (numHeaders * 80 != blockHeaders.length) revert WrongHeaderLength();
             if (numHeaders == 0) revert NoBlocksSubmitted();
@@ -157,11 +155,9 @@ contract BtcPrism is IBtcPrism {
             // buffer slot of height h still holds the hash of block h - NUM_BLOCKS.
             if (blockHeight > latestBlockHeight + 1) revert SegmentAboveTip();
 
-            // sanity check: the new chain must not end in a past difficulty period
             uint256 oldPeriod = latestBlockHeight / 2016;
             uint256 newHeight = blockHeight + numHeaders - 1; // unchecked: numHeaders is at least 1 and 1-1 = 0.
             uint256 newPeriod = newHeight / 2016;
-            if (newPeriod < oldPeriod) revert OldDifficultyPeriod();
 
             // if we crossed a retarget, do extra math to compare chain weight
             uint256 parentPeriod = (blockHeight - 1) / 2016; // unchecked: blockHeight is at least 1.
@@ -173,10 +169,7 @@ contract BtcPrism is IBtcPrism {
                 if (newPeriod == oldPeriod) {
                     // the old canonical chain is past the retarget
                     // we cannot compare length, we must compare total work
-                    oldWork = _workInPeriodUpTo(oldPeriod, latestBlockHeight);
-                } else {
-                    // the old canonical chain is before the retarget
-                    require(oldPeriod == parentPeriod);
+                    oldWork = getWorkInPeriod(oldPeriod, latestBlockHeight);
                 }
             }
 
@@ -186,11 +179,11 @@ contract BtcPrism is IBtcPrism {
             uint256 nReorg = 0;
             for (uint256 i = 0; i < numHeaders; ++i) {
                 // unchecked: This might overflow if numheaders = type(uint256).max - type(uint256).max/2016. But that
-                // is such a massive number that it is not going to overflow.
+                // is such a massive number
+                // that it is not going to overflow.
                 uint256 blockNum = blockHeight + i;
-                bool changed = _verifyAndStoreHeader(blockNum, blockHeaders[80 * i:80 * (i + 1)]); // unchecked:
-                // Overflows if
-                // blockHeaders.length == type(uint256).max.
+                // unchecked: Overflows if blockHeaders.length == type(uint256).max.
+                bool changed = submitBlock(blockNum, blockHeaders[80 * i:80 * (i + 1)]);
                 if (changed && blockNum <= latestBlockHeight) ++nReorg;
             }
 
@@ -202,7 +195,7 @@ contract BtcPrism is IBtcPrism {
                 // numHeaders*80 is bounded by type(uint256).max
                 uint32 newDifficultyBits = Endian.reverse32(uint32(bytes4(lastHeader[72:76])));
 
-                uint256 newWork = _workInPeriodUpTo(newPeriod, newHeight);
+                uint256 newWork = getWorkInPeriod(newPeriod, newHeight);
                 if (newWork <= oldWork) revert InsufficientTotalDifficulty();
 
                 // erase any block hashes above newHeight, now invalidated.
@@ -214,17 +207,17 @@ contract BtcPrism is IBtcPrism {
 
                 emit NewTotalDifficultySinceRetarget(newHeight, newWork, newDifficultyBits);
             } else {
-                // here we know what newPeriod == oldPeriod == parentPeriod
-                // with identical per-block difficulty. just keep the longest chain.
-                require(newPeriod == oldPeriod);
-                require(newPeriod == parentPeriod);
+                // the segment stays inside one period, with identical per-block difficulty.
+                // just keep the longest chain. (a segment in a period before the tip's ends below the tip.)
                 if (newHeight <= latestBlockHeight) revert InsufficientChainLength();
             }
 
             // record the new tip height and timestamp
             latestBlockHeight = uint120(newHeight);
-            latestBlockTime = _headerTime(blockHeaders[blockHeaders.length - 80:]); // blockHeaders.length is at least
-            // 80.
+            uint256 ixT = blockHeaders.length - 12; // blockHeaders.length is at least 80.
+            uint32 time = uint32(bytes4(blockHeaders[ixT:ixT + 4])); // max ixT = type(uint256).max - 12 => max ixT +4
+            // => type(uint256).max - 12 + 4
+            latestBlockTime = Endian.reverse32(time);
 
             // finally, log the new tip
             bytes32 newTip = getBlockHash(newHeight);
@@ -233,16 +226,15 @@ contract BtcPrism is IBtcPrism {
         }
     }
 
-    function _workInPeriodUpTo(
+    function getWorkInPeriod(
         uint256 period,
         uint256 height
     ) private view returns (uint256) {
         unchecked {
-
-            uint256 target = targetFromBits(periods[period].bits);
+            uint256 target = getTarget(periods[period].bits);
             // unchecked: The maximum target is around 2^224 < 2**256
             // ~target / (target + 1) is type(uint256).max if target == 0
-            // but target > 1 => ~target / (target + 1) < type(uint256).max
+            // but target >= 1 => ~target / (target + 1) < type(uint256).max
             // => ~target / (target + 1) + 1 <= type(uint256).max
             // Target >= 1 is checked on the bitcoin level.
             uint256 workPerBlock = ~target / (target + 1) + 1;
@@ -250,7 +242,6 @@ contract BtcPrism is IBtcPrism {
             // unchecked: period is not raw from input but parsed as newHeight/2016.
             // as such, we can multiply it by 2016.
             uint256 numBlocks = height - (period * 2016) + 1;
-            require(numBlocks >= 1 && numBlocks <= 2016);
 
             return numBlocks * workPerBlock;
         }
@@ -259,16 +250,12 @@ contract BtcPrism is IBtcPrism {
     /**
      * @return changed whether the hash stored in the block's slot changed.
      */
-    function _verifyAndStoreHeader(
+    function submitBlock(
         uint256 blockHeight,
         bytes calldata blockHeader
     ) private returns (bool changed) {
         unchecked {
-
-            require(blockHeight > 2016);
-
             // compute the block hash
-            require(blockHeader.length == 80);
             uint256 blockHashNum = Endian.reverse256(uint256(sha256(bytes.concat(sha256(blockHeader)))));
 
             // optimistically save the block hash
@@ -286,56 +273,52 @@ contract BtcPrism is IBtcPrism {
 
             // verify proof-of-work
             bytes4 bits = bytes4(blockHeader[72:76]);
-            // Bitcoin Core's CheckProofOfWork. targetFromBits is 0 for nBits Core rejects.
-            uint256 target = targetFromBits(bits);
-            if (target == 0 || blockHashNum > target) revert HashAboveTarget();
+            // getTarget is 0 for nBits Bitcoin Core rejects. Only a hash of zero would meet it.
+            uint256 target = getTarget(bits);
+            if (blockHashNum > target) revert HashAboveTarget();
 
+            // Bitcoin Core rejects a block timestamped more than two hours ahead of its clock.
+            uint32 time = Endian.reverse32(uint32(bytes4(blockHeader[68:72])));
+            if (time > block.timestamp + 2 hours) revert BlockTimeTooNew();
+
+            // support once-every-2016-blocks retargeting
             uint256 period = blockHeight / 2016;
-            uint256 offset = blockHeight % 2016;
-            if (offset == 0) {
-                // Bitcoin testnet has min-difficulty exceptions; its difficulty stays unchecked.
+            if (blockHeight % 2016 == 0) {
+                // ignore difficulty update rules on testnet.
+                // Bitcoin testnet has some clown hacks regarding difficulty, see
                 // https://blog.lopp.net/the-block-storms-of-bitcoins-testnet/
                 if (!isTestnet) {
-                    Period memory last = periods[period - 1]; // blockHeight > 2016 => period >= 1
-                    // computeNextDifficultyBits clamps, so it would turn a missing (zero) timestamp into plausible
-                    // bits.
-                    if (last.startTime == 0 || last.endTime == 0) revert ZeroPeriodTime();
+                    // the parent is stored, so blockHeight is above the anchor: period >= 1.
+                    Period memory last = periods[period - 1];
                     if (bits != computeNextDifficultyBits(last.bits, last.startTime, last.endTime)) {
                         revert WrongDifficultyBits();
                     }
                 }
-                periods[period] = Period({ bits: bits, startTime: _headerTime(blockHeader), endTime: 0 });
+                periods[period] = Period({ bits: bits, startTime: time, endTime: 0 });
             } else {
+                // verify difficulty
                 if (!isTestnet && bits != periods[period].bits) revert WrongDifficultyBits();
-                if (offset == 2015) periods[period].endTime = _headerTime(blockHeader);
+                if (blockHeight % 2016 == 2015) periods[period].endTime = time;
             }
         }
     }
 
-    function _headerTime(
-        bytes calldata header
-    ) private pure returns (uint32) {
-        return Endian.reverse32(uint32(bytes4(header[68:72])));
-    }
-
     /**
      * @notice Bitcoin's CalculateNextWorkRequired: nBits (header byte order) of the period
-     *          following one with the given nBits and first/last block timestamps.
+     *          following one with the given nBits and first/last block timestamps. nBits Core
+     *          rejects count as a target of zero.
      */
     function computeNextDifficultyBits(
         bytes4 currentDifficultyBits,
         uint256 startTime,
         uint256 endTime
     ) public pure returns (bytes4) {
-        uint256 timespan = endTime > startTime ? endTime - startTime : 0; // Core uses int64; negative clamps to the
-        // minimum
+        // Core uses int64: a negative timespan clamps to the minimum.
+        uint256 timespan = endTime > startTime ? endTime - startTime : 0;
         if (timespan < 302400) timespan = 302400; // 2 weeks / 4
         if (timespan > 4838400) timespan = 4838400; // 2 weeks * 4
-        // Core decodes the previous nBits without a range check and multiplies in wrapping 256-bit arithmetic.
-        uint256 target;
-        unchecked {
-            target = _decodeCompact(currentDifficultyBits) * timespan / 1209600;
-        }
+        // getTarget is at most POW_LIMIT: the product stays below 2**247.
+        uint256 target = getTarget(currentDifficultyBits) * timespan / 1209600;
         if (target > POW_LIMIT) target = POW_LIMIT;
 
         // arith_uint256::GetCompact
@@ -351,28 +334,20 @@ contract BtcPrism is IBtcPrism {
         return bytes4(Endian.reverse32(uint32(mantissa | (size << 24))));
     }
 
-    /**
-     * @notice Bitcoin Core's DeriveTarget: decodes nBits (header byte order) as arith_uint256::SetCompact
-     *          does and returns 0 for a target Core rejects: negative, zero, overflowing or above powLimit.
-     */
-    function targetFromBits(
+    function getTarget(
         bytes32 bits
-    ) public pure returns (uint256 target) {
-        target = _decodeCompact(bits);
-        // Negative or above powLimit. A shift that overflowed leaves 0 or a value above powLimit, so it is caught too.
-        if (bits[2] & 0x80 != 0 || target > POW_LIMIT) return 0;
-    }
-
-    /**
-     * @dev arith_uint256::SetCompact's value of nBits (header byte order): the sign bit is dropped and
-     *       bits shifted past 256 are lost.
-     */
-    function _decodeCompact(
-        bytes32 bits
-    ) private pure returns (uint256) {
-        uint256 compact = Endian.reverse32(uint32(bytes4(bits)));
-        uint256 size = compact >> 24;
-        uint256 word = compact & 0x007fffff;
-        return size <= 3 ? word >> (8 * (3 - size)) : word << (8 * (size - 3));
+    ) public pure returns (uint256) {
+        // Bitcoin represents difficulty using a custom floating-point big int
+        // representation. the "difficulty bits" consist of an 8-bit exponent
+        // and a 24-bit mantissa, which combine to generate a u256 target. the
+        // block hash must not exceed the target.
+        uint256 exp = uint8(bits[3]);
+        uint256 mantissa = uint8(bits[2]);
+        mantissa = (mantissa << 8) | uint8(bits[1]);
+        mantissa = (mantissa << 8) | uint8(bits[0]);
+        // Bitcoin Core's DeriveTarget: 0 for a target Core rejects (negative, zero, overflowing or above powLimit).
+        if (mantissa & 0x800000 != 0) return 0;
+        uint256 target = exp <= 3 ? mantissa >> (8 * (3 - exp)) : mantissa << (8 * (exp - 3));
+        return target > POW_LIMIT ? 0 : target;
     }
 }

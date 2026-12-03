@@ -43,7 +43,9 @@ import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
  *
  * The fill timestamp of an exclusive output is the timestamp of the Bitcoin block that includes the payment. Bitcoin
  * block timestamps are loose: they may be up to 2 hours ahead of real time and only have to be later than the median
- * of the previous 11 blocks. Around the startTime of a 0xe0 output a payment can therefore land on either side:
+ * of the previous 11 blocks. BtcPrism enforces the first rule against this chain's clock. It does not check the second:
+ * that rests on the Bitcoin chain it follows being valid. Around the startTime of a 0xe0 output a payment can therefore
+ * land on either side:
  * - exclusiveFor has to pay early enough for the payment to be included in a block timestamped before startTime. A
  *   later payment is credited to whoever holds the claim.
  * - A solver that claims after startTime has to wait for the median time past of Bitcoin to reach startTime before
