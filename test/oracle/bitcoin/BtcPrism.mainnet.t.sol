@@ -67,25 +67,48 @@ contract BtcPrismMainnetTest is Test {
         assertEq(prism.getBlockHash(977760), 0x0000000000000000000141189eb49e8b217f8e8dc9871358c4661d9f13f345cc);
     }
 
-    /// @dev The deepest replay submit accepts starts 999 blocks below the tip, and getBlockHash serves 1000 below it.
+    /// @dev The deepest replay submit accepts starts 2015 blocks below the tip, and getBlockHash serves 2016 below it.
     function test_reorg_depth_and_block_hash_window() external {
         bytes memory headers = vm.readFileBinary("test/oracle/bitcoin/headers/mainnet-957600-977760.bin");
         BtcPrism prism = _deploy(headers, 957600, HASH_957600);
-        uint256 tip = 957600 + 1100;
+        uint256 tip = 957600 + 2100;
         _advance(prism, headers, 957600, tip);
 
         vm.expectRevert(TooDeepReorg.selector);
-        prism.submit(tip - 1000, _slice(headers, tip - 1000 - 957600, 1002));
-        prism.submit(tip - 999, _slice(headers, tip - 999 - 957600, 1001));
+        prism.submit(tip - 2016, _slice(headers, tip - 2016 - 957600, 2018));
+        prism.submit(tip - 2015, _slice(headers, tip - 2015 - 957600, 2017));
         tip += 1;
         assertEq(prism.getLatestBlockHeight(), tip);
 
-        assertEq(prism.getBlockHash(tip - 1000), _hash(_header(headers, tip - 1000 - 957600)));
+        assertEq(prism.getBlockHash(tip - 2016), _hash(_header(headers, tip - 2016 - 957600)));
         // The ring buffer still holds the block below, but it is no longer served.
-        assertEq(prism.blockHashes((tip - 1001) % 2000), _hash(_header(headers, tip - 1001 - 957600)));
-        assertEq(prism.getBlockHash(tip - 1001), bytes32(0));
+        assertEq(prism.blockHashes((tip - 2017) % 4032), _hash(_header(headers, tip - 2017 - 957600)));
+        assertEq(prism.getBlockHash(tip - 2017), bytes32(0));
         vm.expectRevert("Block not yet submitted");
         prism.getBlockHash(tip + 1);
+    }
+
+    /**
+     * @dev MAX_ALLOWED_REORG is one period, and no more. Fork choice weighs the stored chain only inside the period
+     * the segment ends in, so a tip in the period after that one would count as no work. A real stale block at the
+     * first height of period 477 is outweighed while the tip is in period 477, and too deep once it is in 478.
+     */
+    function test_reorg_depth_stops_where_the_tip_is_two_periods_above_the_parent() external {
+        bytes memory headers = vm.readFileBinary("test/oracle/bitcoin/headers/mainnet-957600-977760.bin");
+        bytes memory stale =
+            hex"1000d6278ace279314a28a2fbb9ed7260491672a4417c99d7f80000000000000000000009b527fba6703332cdb7ba0e442dc6c77cc197ecf5378a49812651f3d900140d49c8d776a3d350217d28d6bbf";
+        BtcPrism prism = _deploy(headers, 957600, HASH_957600);
+
+        // The last block of period 477: the stale block is 2016 deep.
+        _advance(prism, headers, 957600, 963647);
+        vm.expectRevert(InsufficientTotalDifficulty.selector);
+        prism.submit(961632, stale);
+
+        // The first block of period 478.
+        _advance(prism, headers, 957600, 963648);
+        vm.expectRevert(TooDeepReorg.selector);
+        prism.submit(961632, stale);
+        assertEq(prism.getBlockHash(961632), _hash(_header(headers, 961632 - 957600)));
     }
 
     // --- Reorgs onto the main chain from real stale blocks next to a retarget --- //

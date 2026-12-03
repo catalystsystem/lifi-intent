@@ -19,7 +19,7 @@ import {
     ZeroPeriodTime
 } from "src/integrations/oracles/bitcoin/external/interfaces/IBtcPrism.sol";
 
-/// @dev Lets a test overwrite stored block hashes, standing in for a ring buffer that 2000 submitted blocks have
+/// @dev Lets a test overwrite stored block hashes, standing in for a ring buffer that 4032 submitted blocks have
 /// wrapped around.
 contract BtcPrismHarness is BtcPrism {
     constructor(
@@ -35,7 +35,7 @@ contract BtcPrismHarness is BtcPrism {
         uint256 blockHeight,
         bytes32 blockHash
     ) external {
-        blockHashes[blockHeight % 2000] = blockHash;
+        blockHashes[blockHeight % 4032] = blockHash;
     }
 }
 
@@ -259,7 +259,7 @@ contract BtcPrismTest is Test {
 
     /// @dev A single header: the last of its period, the first of the next (a retarget), then one inside a period. Each
     /// writes a ring buffer slot that was empty, and the retarget a period record that was empty: the most a header
-    /// costs. Once the ring buffer has wrapped, after 2000 blocks, a header overwrites a used slot for less.
+    /// costs. Once the ring buffer has wrapped, after 4032 blocks, a header overwrites a used slot for less.
     /// forge-config: default.isolate = true
     function test_submit_gas() external {
         BtcPrism prism = _prism();
@@ -489,14 +489,14 @@ contract BtcPrismTest is Test {
     }
 
     function test_revert_submit_above_tip() external {
-        // The tip is the sixth block of a period, and the ring buffer slot of tip + 2000 is the tip's own. (Block
+        // The tip is the sixth block of a period, and the ring buffer slot of tip + 4032 is the tip's own. (Block
         // 717694 stands in for that tip.)
         uint120 tip = 717696 + 5;
         BtcPrism prism = new BtcPrism(tip, HASH_717694, TIME_717694, BITS_355, TIME_715680, false);
 
-        // its real successor is not accepted 2000 blocks higher...
+        // its real successor is not accepted 4032 blocks higher...
         vm.expectRevert(abi.encodeWithSelector(SegmentAboveTip.selector));
-        prism.submit(tip + 2001, HEADER_717695);
+        prism.submit(tip + 4033, HEADER_717695);
         vm.expectRevert(abi.encodeWithSelector(SegmentAboveTip.selector));
         prism.submit(tip + 2, HEADER_717695);
         assertEq(prism.getLatestBlockHeight(), tip);
@@ -508,7 +508,7 @@ contract BtcPrismTest is Test {
     }
 
     function test_revert_submit_above_tip_on_stale_slot() external {
-        // After 2000 blocks the slot of tip + 1 still holds block tip - 1999. (Block 717694 stands in for that old
+        // After 4032 blocks the slot of tip + 1 still holds block tip - 4031. (Block 717694 stands in for that old
         // block.) Its real successor must not be accepted again at tip + 2.
         uint120 tip = 717680; // offset 2000 of period 355
         BtcPrismHarness prism = new BtcPrismHarness(tip, keccak256("tip"), TIME_717694, BITS_355, TIME_715680, false);
@@ -519,12 +519,35 @@ contract BtcPrismTest is Test {
         assertEq(prism.getLatestBlockHeight(), tip);
     }
 
+    function test_ring_keeps_hash_window_after_deepest_rollback() external {
+        // Testnet mode weighs a period at its first block's nBits, so block 717696 alone outweighs a full period at
+        // difficulty 1. The tip falls from the last block of period 356 to its first, the furthest a tip can fall.
+        uint120 tip = 717696 + 2015;
+        BtcPrismHarness prism =
+            new BtcPrismHarness(tip, keccak256("tip"), TIME_717694, hex"ffff001d", TIME_715680, true);
+        prism.setBlockHash(717695, HASH_717695);
+        prism.setBlockHash(717696 - 2016, keccak256("oldest"));
+
+        vm.expectEmit(address(prism));
+        emit BtcPrism.Reorg(2016, keccak256("tip"), HASH_717696);
+        prism.submit(717696, HEADER_717696);
+        assertEq(prism.getLatestBlockHeight(), 717696);
+        assertEq(prism.blockHashes(tip % 4032), bytes32(0));
+
+        // getBlockHash now serves down to 717696 - 2016, which is 4031 below the old tip. 4032 slots is the smallest
+        // ring in which erasing the old tip leaves that hash alone.
+        assertEq(prism.getBlockHash(717696 - 2016), keccak256("oldest"));
+        prism.blockHashes(4031);
+        vm.expectRevert();
+        prism.blockHashes(4032);
+    }
+
     function test_submit_start_height_scan() external {
         uint256 accepted = 0;
         // one call per 400 start heights, to keep the memory of each call small
-        for (uint256 d = 0; d < 5200; d += 400) {
-            accepted += this.scanFromRealAnchor(717694 - 1100 + d, 400);
-            accepted += this.scanFromEarlyTip(717696 + 5 - 1100 + d, 400);
+        for (uint256 d = 0; d < 6400; d += 400) {
+            accepted += this.scanFromRealAnchor(717694 - 2100 + d, 400);
+            accepted += this.scanFromEarlyTip(717696 + 5 - 2100 + d, 400);
         }
         // one header and three headers on the real anchor, one header on the early tip
         assertEq(accepted, 3);
@@ -552,7 +575,7 @@ contract BtcPrismTest is Test {
         }
     }
 
-    /// @dev Tip early in a period, where tip + 2001 is in the same period.
+    /// @dev Tip early in a period. The scan passes tip + 4033, whose parent slot is the tip's.
     function scanFromEarlyTip(
         uint256 from,
         uint256 count
@@ -695,17 +718,17 @@ contract BtcPrismTest is Test {
     }
 
     function test_revert_submit_at_or_below_first_retarget() external {
-        // The lowest tip there can be. Heights up to 2016 are either more than 1000 blocks below it, or their parent is
+        // The lowest tip there can be. Heights up to 2016 are either more than 2016 blocks deep, or their parent is
         // not stored.
         BtcPrism prism = new BtcPrism(2017, HASH_717694, TIME_717694, BITS_355, TIME_715680, false);
         vm.expectRevert(abi.encodeWithSelector(TooDeepReorg.selector));
         prism.submit(0, HEADER_717695);
         vm.expectRevert(abi.encodeWithSelector(TooDeepReorg.selector));
-        prism.submit(1017, HEADER_717695);
+        prism.submit(1, HEADER_717695);
         vm.expectRevert(abi.encodeWithSelector(BadParent.selector));
-        prism.submit(1018, HEADER_717695);
+        prism.submit(2, HEADER_717695);
         vm.expectRevert(abi.encodeWithSelector(NoParent.selector));
-        prism.submit(1018, _headerNoParent());
+        prism.submit(2, _headerNoParent());
         // 2016 is the first block of period 1: it never gets as far as reading period 0.
         vm.expectRevert(abi.encodeWithSelector(BadParent.selector));
         prism.submit(2016, HEADER_717695);
@@ -724,8 +747,8 @@ contract BtcPrismTest is Test {
         _assertPeriod(prism, 355, BITS_355, TIME_715680, TIME_717695);
         _assertPeriod(prism, 356, BITS_356, TIME_717696, 0);
 
-        // The tip is the first block of period 357. A segment that crosses into period 356 starts at least a period,
-        // so more than 1000 blocks, below it.
+        // The tip is the first block of period 357. A segment that crosses into period 356 replaces at least the 2017
+        // blocks from 717696 up, one more than MAX_ALLOWED_REORG.
         prism = new BtcPrism(719712, HASH_717694, TIME_717694, BITS_356, 0, false);
         vm.expectRevert(abi.encodeWithSelector(TooDeepReorg.selector));
         prism.submit(717696, HEADER_717696);
@@ -850,7 +873,7 @@ contract BtcPrismTest is Test {
         assertEq(prism.getBlockHash(4031), HASH_Y_4031);
         assertEq(prism.getBlockHash(4032), HASH_Y_4032);
         assertEq(prism.getBlockHash(4033), HASH_Y_4033);
-        assertEq(prism.blockHashes(4034 % 2000), bytes32(0));
+        assertEq(prism.blockHashes(4034 % 4032), bytes32(0));
         _assertPeriod(prism, 1, BITS_DIFFICULTY_1, FORK_START, FORK_START + 1 weeks);
         _assertPeriod(prism, 2, BITS_DIFFICULTY_2, FORK_START + 1 weeks + 600, 0);
 
@@ -897,8 +920,8 @@ contract BtcPrismTest is Test {
         assertEq(prism.getLatestBlockHeight(), 4034);
         assertEq(prism.getBlockHash(4031), HASH_Y_4031);
         assertEq(prism.getBlockHash(4034), HASH_Y_4034);
-        assertEq(prism.blockHashes(4035 % 2000), bytes32(0));
-        assertEq(prism.blockHashes(4036 % 2000), bytes32(0));
+        assertEq(prism.blockHashes(4035 % 4032), bytes32(0));
+        assertEq(prism.blockHashes(4036 % 4032), bytes32(0));
     }
 
     function test_fork_choice_inside_period() external {

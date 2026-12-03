@@ -5,7 +5,7 @@ import { Endian } from "./Endian.sol";
 import "./interfaces/IBtcPrism.sol";
 
 // Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/BtcPrism.sol at
-// a733423effb6cfcca4e788dc3c7dc81bcbf61e25, formatted with this repository's forge fmt. Change it there first, then
+// 500753c70d3073446b81e808391bfdbe5caab1de, formatted with this repository's forge fmt. Change it there first, then
 // vendor the new revision.
 
 // BtcPrism lets you prove that a Bitcoin transaction executed, on Ethereum. It
@@ -56,9 +56,10 @@ contract BtcPrism is IBtcPrism {
      * 2010, and anything over 5 blocks would be considered catastrophic today.)
      * Storing only the last n blocks saves ~17,000 gas per block.
      */
-    // 1000 blocks is: 10000 minutes = 166 hours = 6.9 days.
-    uint256 constant MAX_ALLOWED_REORG = 1000;
-    uint256 constant NUM_BLOCKS = 2000;
+    // 2016 blocks is one retargeting period: 20160 minutes = 14 days. submit cannot weigh a
+    // deeper reorg: a tip two periods above the segment's parent would count as no work.
+    uint256 constant MAX_ALLOWED_REORG = 2016;
+    uint256 constant NUM_BLOCKS = 4032;
     bytes32[NUM_BLOCKS] public blockHashes;
 
     struct Period {
