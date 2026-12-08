@@ -46,18 +46,10 @@ import { Permit2WitnessType } from "../escrow/Permit2WitnessType.sol";
  *
  * @dev
  * - The solver of the first output is paid all inputs, whoever filled the other outputs, as in InputSettlerEscrow.
- * - As in InputSettlerEscrow, a proof names an output by its contents, not its index: one fill proves every identical
- * output of an order.
- * - If the input oracle attests more than one fill of an output, the caller of `finalise` chooses which is used.
- * - The solver is paid at a time it does not choose. The settler makes no callback, but native inputs are paid with a
- * call to the recipient, which can run its code or revert.
- * - A solver whose rightmost 20 bytes are 0, or that refuses an input, cannot be finalised to. Unless the oracle
- * attests another fill, the order can then only be refunded after expiry, although its outputs were filled. An
- * `order.user` that refuses an input blocks the refund. Inputs paid or refunded to the settler itself are lost.
- * - After `order.expires`, `refund` and `finalise` race and the first wins.
- * - Tokens that take a fee on transfer, rebase, or charge the sender on top of the amount must not be escrowed: the
- * escrow holds one balance per token and other orders would pay the difference. The reentrancy guard keeps the ERC-3009
- * balance comparison sound: a nested collection would be counted for both orders.
+ * - As anyone can finalise an order, its inputs may be paid out unexpectedly, at any time and by anyone.
+ * - Fee-on-transfer tokens are explicitly not supported.
+ * - The reentrancy guard keeps the ERC-3009 balance comparison sound: a nested collection would be counted for both
+ * orders.
  */
 contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransient, IHooklessInputSettlerEscrow {
     using StandardOrderType for StandardOrder;
