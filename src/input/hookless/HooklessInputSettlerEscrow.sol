@@ -4,7 +4,6 @@ pragma solidity ^0.8.26;
 import { IERC20 } from "openzeppelin/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "openzeppelin/token/ERC20/utils/SafeERC20.sol";
 import { Address } from "openzeppelin/utils/Address.sol";
-import { ReentrancyGuardTransient } from "openzeppelin/utils/ReentrancyGuardTransient.sol";
 import { EIP712 } from "openzeppelin/utils/cryptography/EIP712.sol";
 import { ISignatureTransfer } from "permit2/src/interfaces/ISignatureTransfer.sol";
 
@@ -38,7 +37,6 @@ import { Permit2WitnessType } from "../escrow/Permit2WitnessType.sol";
  * InputSettlerEscrow, the address in its rightmost 20 bytes is paid and has to be non-zero.
  * - No `finaliseWithSignature`, `purchaseOrder`, `refundOnNonFill` or callback. `finalise` with a `call` argument
  * reverts unless `call` is empty.
- * - `open`, `openFor`, `finalise` and `refund` share a transient reentrancy guard.
  * - EIP-712 domain "OIFHooklessEscrow" and interface IHooklessInputSettlerEscrow.
  * Everything else is as in InputSettlerEscrow: the order identifier, any number of inputs and outputs, native inputs
  * funded by msg.value, collection through Permit2, ERC-3009 or the sponsor, `refund` by anyone after expiry, and no
@@ -48,10 +46,8 @@ import { Permit2WitnessType } from "../escrow/Permit2WitnessType.sol";
  * - The solver of the first output is paid all inputs, whoever filled the other outputs, as in InputSettlerEscrow.
  * - As anyone can finalise an order, its inputs may be paid out unexpectedly, at any time and by anyone.
  * - Fee-on-transfer tokens are explicitly not supported.
- * - The reentrancy guard keeps the ERC-3009 balance comparison sound: a nested collection would be counted for both
- * orders.
  */
-contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransient, IHooklessInputSettlerEscrow {
+contract HooklessInputSettlerEscrow is InputSettlerBase, IHooklessInputSettlerEscrow {
     using StandardOrderType for StandardOrder;
     using LibAddress for uint256;
 
@@ -66,6 +62,8 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
     error InvalidOrderStatus();
     /// @dev A native input cannot be collected through a signature.
     error NativeTokenNotSupported();
+    /// @dev Reentrancy detected.
+    error ReentrancyDetected();
     error SignatureAndInputsNotEqual();
     error SignatureNotSupported(bytes1);
 
@@ -110,9 +108,13 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
      */
     function open(
         StandardOrder calldata order
-    ) external payable nonReentrant {
+    ) external payable {
         bytes32 orderId = _beforeCollect(order);
         _collectFromSender(order.inputs);
+
+        // Validate that there has been no reentrancy.
+        if (orderStatus[orderId] != OrderStatus.Deposited) revert ReentrancyDetected();
+
         emit Open(orderId, order);
     }
 
@@ -131,7 +133,7 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
         StandardOrder calldata order,
         address sponsor,
         bytes calldata signature
-    ) external payable nonReentrant {
+    ) external payable {
         bytes32 orderId = _beforeCollect(order);
 
         // Check the first byte of the signature for signature type then collect the inputs.
@@ -148,6 +150,9 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
         } else {
             revert SignatureNotSupported(signatureType);
         }
+
+        // Validate that there has been no reentrancy.
+        if (orderStatus[orderId] != OrderStatus.Deposited) revert ReentrancyDetected();
 
         emit Open(orderId, order);
     }
@@ -307,7 +312,7 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
      */
     function refund(
         StandardOrder calldata order
-    ) external nonReentrant {
+    ) external {
         _validateInputChain(order.originChainId);
         _validateTimestampHasPassed(order.expires);
 
@@ -330,7 +335,7 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
         StandardOrder calldata order,
         SolveParams[] calldata solveParams,
         bytes32 destination
-    ) external nonReentrant {
+    ) external {
         _finalise(order, solveParams, destination);
     }
 
@@ -348,7 +353,7 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
         SolveParams[] calldata solveParams,
         bytes32 destination,
         bytes calldata call
-    ) external nonReentrant {
+    ) external {
         if (call.length != 0) revert CallNotSupported();
         _finalise(order, solveParams, destination);
     }

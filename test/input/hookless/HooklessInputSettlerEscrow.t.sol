@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import { ReentrancyGuardTransient } from "openzeppelin/utils/ReentrancyGuardTransient.sol";
-
 import { InputSettlerBase } from "../../../src/input/InputSettlerBase.sol";
 import { HooklessInputSettlerEscrow } from "../../../src/input/hookless/HooklessInputSettlerEscrow.sol";
 import { MandateOutput } from "../../../src/input/types/MandateOutputType.sol";
@@ -1216,98 +1214,108 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         _open(resting);
     }
 
-    /**
-     * @dev Makes `caller` call the settler with `outer`, once for every order function the token calls back with from
-     * the transfer of the outer call. The outer call succeeds and every nested call is rejected without effect.
-     */
-    function _assertNotReentered(
-        HooklessHookERC20 hookToken,
-        StandardOrder memory order,
-        address caller,
-        bytes memory outer,
-        bool beforeTransfer
-    ) internal {
-        StandardOrder memory other = _order(address(hookToken), AMOUNT / 2, alwaysYesOracle);
-        other.nonce = 2;
-        // The token can pay for whatever it calls.
-        _fund(hookToken, address(hookToken), 2 * AMOUNT);
-        bytes[5] memory nested = [
-            abi.encodeCall(settler.open, (other)),
-            abi.encodeCall(settler.openFor, (other, address(hookToken), hex"")),
+    /// @dev The calls a token could make back into the settler to settle `order` a second time.
+    function _settleAgain(
+        StandardOrder memory order
+    ) internal view returns (bytes[3] memory) {
+        return [
             abi.encodeCall(IFinalise.finalise, (order, _solveParams(), recipientId)),
             abi.encodeCall(IInputSettlerEscrow.finalise, (order, _solveParams(), recipientId, hex"")),
             abi.encodeCall(settler.refund, (order))
         ];
-
-        uint256 snapshot = vm.snapshotState();
-        for (uint256 i; i < nested.length; ++i) {
-            hookToken.setHook(address(settler), nested[i], beforeTransfer);
-            vm.prank(caller);
-            (bool success,) = address(settler).call(outer);
-            assertTrue(success);
-
-            assertTrue(hookToken.hookCalled());
-            assertFalse(hookToken.hookSuccess());
-            assertEq(bytes4(hookToken.hookReturnData()), ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
-            assertEq(hookToken.balanceOf(address(hookToken)), 2 * AMOUNT);
-            _assertStatus(other, IHooklessInputSettlerEscrow.OrderStatus.None);
-            if (i + 1 < nested.length) vm.revertToState(snapshot);
-        }
     }
 
-    /// forge-config: default.fuzz.runs = 32
-    function test_reentrancy_during_open(
+    /// @dev Opens another order from within a transfer of `outer`, as InputSettlerEscrow allows.
+    function _assertNestedOpenSucceeds(
+        HooklessHookERC20 hookToken,
+        address caller,
+        bytes memory outer,
         bool beforeTransfer
-    ) external {
-        (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
-        _fund(hookToken, solver, AMOUNT);
+    ) internal returns (StandardOrder memory other) {
+        other = _order(address(hookToken), AMOUNT / 2, alwaysYesOracle);
+        other.nonce = 2;
+        _fund(hookToken, address(hookToken), AMOUNT / 2);
+        hookToken.setHook(address(settler), abi.encodeCall(settler.open, (other)), beforeTransfer);
 
-        _assertNotReentered(hookToken, order, solver, abi.encodeCall(settler.open, (order)), beforeTransfer);
-
-        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
-        assertEq(hookToken.balanceOf(address(settler)), 2 * AMOUNT);
-        assertEq(hookToken.balanceOf(recipient), 0);
+        vm.prank(caller);
+        (bool success,) = address(settler).call(outer);
+        assertTrue(success);
+        assertTrue(hookToken.hookSuccess());
+        _assertStatus(other, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
     }
 
+    /// @dev Settling an order from within the collection of its own inputs fails the opening, as in
+    /// InputSettlerEscrow: the order was not Deposited when its collection ended.
     /// forge-config: default.fuzz.runs = 32
-    function test_reentrancy_during_open_for(
+    function test_reentrancy_open_revert_settled_during_collection(
         bool beforeTransfer,
-        bool withPermit2
+        uint8 openWith
     ) external {
         (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
         _fund(hookToken, solver, AMOUNT);
         vm.prank(solver);
         hookToken.approve(permit2, type(uint256).max);
-        bytes memory signature = withPermit2 ? _permit2Signature(address(settler), order) : bytes(hex"");
+        openWith = openWith % 3;
+        bytes memory outer = openWith == 0
+            ? abi.encodeCall(settler.open, (order))
+            : abi.encodeCall(
+                settler.openFor,
+                (order, solver, openWith == 1 ? bytes(hex"") : _permit2Signature(address(settler), order))
+            );
 
-        _assertNotReentered(
-            hookToken, order, solver, abi.encodeCall(settler.openFor, (order, solver, signature)), beforeTransfer
-        );
+        // Refund cannot be reached before expiry, which opening requires to be ahead.
+        bytes[3] memory nested = _settleAgain(order);
+        for (uint256 i; i < 2; ++i) {
+            hookToken.setHook(address(settler), nested[i], beforeTransfer);
+            vm.prank(solver);
+            vm.expectRevert(HooklessInputSettlerEscrow.ReentrancyDetected.selector);
+            (bool success,) = address(settler).call(outer);
+            success;
+        }
 
-        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
-        assertEq(hookToken.balanceOf(address(settler)), 2 * AMOUNT);
+        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.None);
+        assertEq(hookToken.balanceOf(address(settler)), AMOUNT);
+        assertEq(hookToken.balanceOf(solver), AMOUNT);
         assertEq(hookToken.balanceOf(recipient), 0);
     }
 
+    /// forge-config: default.fuzz.runs = 32
+    function test_reentrancy_open_another_order_during_open(
+        bool beforeTransfer
+    ) external {
+        (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
+        _fund(hookToken, solver, AMOUNT);
+
+        _assertNestedOpenSucceeds(hookToken, solver, abi.encodeCall(settler.open, (order)), beforeTransfer);
+
+        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
+        assertEq(hookToken.balanceOf(address(settler)), 2 * AMOUNT + AMOUNT / 2);
+    }
+
+    /// @dev Finalise and refund resolve the order before paying: it cannot be settled again from within the payment.
     /// forge-config: default.fuzz.runs = 32
     function test_reentrancy_during_finalise(
         bool beforeTransfer
     ) external {
         (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
         _open(order);
+        bytes[3] memory nested = _settleAgain(order);
 
-        _assertNotReentered(
-            hookToken,
-            order,
-            anyone,
-            abi.encodeCall(IFinalise.finalise, (order, _solveParams(), recipientId)),
-            beforeTransfer
-        );
+        uint256 snapshot = vm.snapshotState();
+        for (uint256 i; i < nested.length; ++i) {
+            if (i == 2) vm.warp(uint256(expires) + 1);
+            hookToken.setHook(address(settler), nested[i], beforeTransfer);
+            vm.prank(anyone);
+            settler.finalise(order, _solveParams(), recipientId);
+            assertTrue(hookToken.hookCalled());
+            assertEq(bytes4(hookToken.hookReturnData()), HooklessInputSettlerEscrow.InvalidOrderStatus.selector);
 
-        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Claimed);
-        assertEq(hookToken.balanceOf(recipient), AMOUNT);
-        assertEq(hookToken.balanceOf(solver), 0);
-        assertEq(hookToken.balanceOf(address(settler)), AMOUNT);
+            _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Claimed);
+            assertEq(hookToken.balanceOf(recipient), AMOUNT);
+            assertEq(hookToken.balanceOf(solver), 0);
+            assertEq(hookToken.balanceOf(address(settler)), AMOUNT);
+            vm.revertToState(snapshot);
+        }
     }
 
     /// forge-config: default.fuzz.runs = 32
@@ -1317,13 +1325,38 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
         _open(order);
         vm.warp(uint256(expires) + 1);
+        bytes[3] memory nested = _settleAgain(order);
 
-        _assertNotReentered(hookToken, order, anyone, abi.encodeCall(settler.refund, (order)), beforeTransfer);
+        uint256 snapshot = vm.snapshotState();
+        for (uint256 i; i < nested.length; ++i) {
+            hookToken.setHook(address(settler), nested[i], beforeTransfer);
+            vm.prank(anyone);
+            settler.refund(order);
+            assertTrue(hookToken.hookCalled());
+            assertEq(bytes4(hookToken.hookReturnData()), HooklessInputSettlerEscrow.InvalidOrderStatus.selector);
 
-        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Refunded);
-        assertEq(hookToken.balanceOf(solver), AMOUNT);
-        assertEq(hookToken.balanceOf(recipient), 0);
-        assertEq(hookToken.balanceOf(address(settler)), AMOUNT);
+            _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Refunded);
+            assertEq(hookToken.balanceOf(solver), AMOUNT);
+            assertEq(hookToken.balanceOf(recipient), 0);
+            assertEq(hookToken.balanceOf(address(settler)), AMOUNT);
+            vm.revertToState(snapshot);
+        }
+    }
+
+    /// forge-config: default.fuzz.runs = 32
+    function test_reentrancy_open_another_order_during_finalise(
+        bool beforeTransfer
+    ) external {
+        (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
+        _open(order);
+
+        _assertNestedOpenSucceeds(
+            hookToken, anyone, abi.encodeCall(IFinalise.finalise, (order, _solveParams(), recipientId)), beforeTransfer
+        );
+
+        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Claimed);
+        assertEq(hookToken.balanceOf(recipient), AMOUNT);
+        assertEq(hookToken.balanceOf(address(settler)), AMOUNT + AMOUNT / 2);
     }
 
     /// @dev Finalise and refund take no native value.
