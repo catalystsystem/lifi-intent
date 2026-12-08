@@ -96,12 +96,6 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         return abi.encodeWithSelector(HooklessInputSettlerEscrow.DestinationNotSolver.selector, solverId, destination);
     }
 
-    function _solverNotAnAddressError(
-        bytes32 solverId
-    ) internal pure override returns (bytes memory) {
-        return abi.encodeWithSelector(HooklessInputSettlerEscrow.SolverNotAnAddress.selector, solverId);
-    }
-
     function _finalisedError() internal pure override returns (bytes memory) {
         return abi.encodeWithSelector(HooklessInputSettlerEscrow.InvalidOrderStatus.selector);
     }

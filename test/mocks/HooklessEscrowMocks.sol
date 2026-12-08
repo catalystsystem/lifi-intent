@@ -71,3 +71,6 @@ contract HooklessHookERC20 is MockERC20 {
         (hookSuccess, hookReturnData) = target.call(_hookData);
     }
 }
+
+/// @dev Has no code to receive native value: every native payment to it reverts.
+contract HooklessNoNativeReceiver { }

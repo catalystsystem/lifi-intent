@@ -12,7 +12,11 @@ import { IInputSettlerEscrow } from "../../../src/interfaces/IInputSettlerEscrow
 import { LibAddress } from "../../../src/libs/LibAddress.sol";
 import { MandateOutputEncodingLib } from "../../../src/libs/MandateOutputEncodingLib.sol";
 
-import { HooklessFeeOnTransferERC20, HooklessHookERC20 } from "../../mocks/HooklessEscrowMocks.sol";
+import {
+    HooklessFeeOnTransferERC20,
+    HooklessHookERC20,
+    HooklessNoNativeReceiver
+} from "../../mocks/HooklessEscrowMocks.sol";
 import { MockERC20 } from "../../mocks/MockERC20.sol";
 import { InputSettlerEscrowTestBase } from "../escrow/InputSettlerEscrow.base.t.sol";
 
@@ -403,21 +407,23 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         bytes memory signature = _3009Signature(inputSettlerEscrow, order);
 
         vm.prank(anyone);
-        vm.expectRevert("Signature invalid");
+        // The token rejects the signature, which is then read as bytes[] and does not hold one per input.
+        vm.expectRevert(HooklessInputSettlerEscrow.SignatureAndInputsNotEqual.selector);
         settler.openFor(order, solver, signature);
         assertEq(token.balanceOf(solver), AMOUNT);
     }
 
-    /// @dev With a single input there is a single signature: the standard settler's array encoding is not read.
-    function test_open_for_3009_revert_array_encoded() external {
+    /// @dev As in InputSettlerEscrow, a single input's signature may also be abi-encoded as bytes[].
+    function test_open_for_3009_array_encoded() external {
         StandardOrder memory order = _order(AMOUNT);
         token.mint(solver, AMOUNT);
         bytes[] memory signatures = new bytes[](1);
         signatures[0] = get3009Signature(solverPrivateKey, address(settler), 0, order);
 
         vm.prank(anyone);
-        vm.expectRevert("Signature invalid");
         settler.openFor(order, solver, abi.encodePacked(bytes1(0x01), abi.encode(signatures)));
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
     }
 
     function test_open_for_revert_signature_not_supported() external {
@@ -520,39 +526,237 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         assertEq(token.balanceOf(solver), 0);
     }
 
-    function test_open_revert_two_outputs() external {
-        StandardOrder memory order = _order(AMOUNT);
-        MandateOutput[] memory outputs = new MandateOutput[](2);
-        outputs[0] = order.outputs[0];
-        outputs[1] = order.outputs[0];
-        order.outputs = outputs;
-        _assertOpenReverts(order, abi.encodeWithSelector(HooklessInputSettlerEscrow.NotSingleOutput.selector, 2));
-    }
-
-    function test_open_revert_no_outputs() external {
-        StandardOrder memory order = _order(AMOUNT);
-        order.outputs = new MandateOutput[](0);
-        _assertOpenReverts(order, abi.encodeWithSelector(HooklessInputSettlerEscrow.NotSingleOutput.selector, 0));
-    }
-
-    function test_open_revert_two_inputs() external {
-        StandardOrder memory order = _order(AMOUNT);
+    /// @dev An order with two ERC-20 inputs and two outputs is paid in full to the solver of its first output, once
+    /// both fills are proven.
+    function test_two_inputs_and_outputs_pay_the_solver_of_the_first_output() external {
+        // The test contract is the input oracle: only the fills it attests are proven.
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
         uint256[2][] memory inputs = new uint256[2][](2);
-        inputs[0] = [uint256(uint160(address(token))), AMOUNT / 2];
+        inputs[0] = [uint256(uint160(address(token))), AMOUNT];
         inputs[1] = [uint256(uint160(address(anotherToken))), AMOUNT / 2];
         order.inputs = inputs;
-        _assertOpenReverts(order, abi.encodeWithSelector(HooklessInputSettlerEscrow.NotSingleInput.selector, 2));
+        MandateOutput[] memory outputs = new MandateOutput[](2);
+        outputs[0] = order.outputs[0];
+        outputs[1] = MandateOutput({
+            oracle: outputs[0].oracle,
+            settler: outputs[0].settler,
+            chainId: outputs[0].chainId,
+            token: outputs[0].token,
+            amount: outputs[0].amount + 1,
+            recipient: outputs[0].recipient,
+            callbackData: hex"",
+            context: _context(anyone)
+        });
+        order.outputs = outputs;
+        _fund(token, solver, AMOUNT);
+        _fund(anotherToken, solver, AMOUNT / 2);
+        uint256 anotherBefore = anotherToken.balanceOf(recipient);
+
+        vm.prank(solver);
+        settler.open(order);
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+        assertEq(anotherToken.balanceOf(address(settler)), AMOUNT / 2);
+
+        bytes32 orderId = settler.orderIdentifier(order);
+        bytes32 anyoneId = anyone.toIdentifier();
+        InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](2);
+        solveParams[0] = InputSettlerBase.SolveParams({ timestamp: fillDeadline, solver: recipientId });
+        solveParams[1] = InputSettlerBase.SolveParams({ timestamp: fillDeadline, solver: anyoneId });
+
+        // Every output needs a fill.
+        vm.expectRevert(InputSettlerBase.InvalidTimestampLength.selector);
+        settler.finalise(order, _solveParams(), recipientId);
+
+        // The oracle attests both fills together: the first by recipient, the second by anyone.
+        _validProofSeries[
+            bytes.concat(_proofSeries(outputs[0], orderId, recipientId), _proofSeries(outputs[1], orderId, anyoneId))
+        ] = true;
+        // The fill of the second output is checked too: it was not by recipient.
+        InputSettlerBase.SolveParams[] memory wrongSecond = new InputSettlerBase.SolveParams[](2);
+        wrongSecond[0] = solveParams[0];
+        wrongSecond[1] = InputSettlerBase.SolveParams({ timestamp: fillDeadline, solver: recipientId });
+        vm.expectRevert(InvalidProofSeries.selector);
+        settler.finalise(order, wrongSecond, recipientId);
+        // Only the solver of the first output is paid.
+        vm.expectRevert(
+            abi.encodeWithSelector(HooklessInputSettlerEscrow.DestinationNotSolver.selector, recipientId, anyoneId)
+        );
+        settler.finalise(order, solveParams, anyoneId);
+
+        vm.prank(anyone);
+        settler.finalise(order, solveParams, recipientId);
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(anotherToken.balanceOf(recipient) - anotherBefore, AMOUNT / 2);
+        assertEq(token.balanceOf(anyone), 0);
+        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Claimed);
     }
 
-    function test_open_revert_no_inputs() external {
+    function _proofSeries(
+        MandateOutput memory output,
+        bytes32 orderId,
+        bytes32 solverId
+    ) internal view returns (bytes memory) {
+        bytes32 payloadHash =
+            MandateOutputEncodingLib.hashFillDescriptionMemory(solverId, orderId, fillDeadline, output);
+        return abi.encodePacked(output.chainId, output.oracle, output.settler, payloadHash);
+    }
+
+    /// @dev Permit2 collects several inputs, two of them of the same token, in one batch.
+    function test_open_for_permit2_two_inputs_of_one_token() external {
         StandardOrder memory order = _order(AMOUNT);
-        order.inputs = new uint256[2][](0);
-        _assertOpenReverts(order, abi.encodeWithSelector(HooklessInputSettlerEscrow.NotSingleInput.selector, 0));
+        uint256[2][] memory inputs = new uint256[2][](3);
+        inputs[0] = [uint256(uint160(address(token))), AMOUNT];
+        inputs[1] = [uint256(uint160(address(anotherToken))), AMOUNT / 2];
+        inputs[2] = [uint256(uint160(address(token))), AMOUNT / 4];
+        order.inputs = inputs;
+        token.mint(solver, AMOUNT + AMOUNT / 4);
+        anotherToken.mint(solver, AMOUNT / 2);
+        vm.prank(solver);
+        anotherToken.approve(permit2, type(uint256).max);
+        bytes memory signature = _permit2Signature(address(settler), order);
+
+        vm.prank(anyone);
+        settler.openFor(order, solver, signature);
+        assertEq(token.balanceOf(address(settler)), AMOUNT + AMOUNT / 4);
+        assertEq(anotherToken.balanceOf(address(settler)), AMOUNT / 2);
     }
 
-    function test_open_revert_native_input() external {
+    /// @dev ERC-3009 collects several inputs from a bytes[] of one signature per input.
+    function test_open_for_3009_two_inputs() external {
+        StandardOrder memory order = _order(AMOUNT);
+        uint256[2][] memory inputs = new uint256[2][](2);
+        inputs[0] = [uint256(uint160(address(token))), AMOUNT];
+        inputs[1] = [uint256(uint160(address(anotherToken))), AMOUNT / 2];
+        order.inputs = inputs;
+        token.mint(solver, AMOUNT);
+        anotherToken.mint(solver, AMOUNT / 2);
+        bytes[] memory signatures = new bytes[](2);
+        signatures[0] = get3009Signature(solverPrivateKey, address(settler), 0, order);
+        signatures[1] = get3009Signature(solverPrivateKey, address(settler), 1, order);
+
+        vm.prank(anyone);
+        vm.expectRevert(HooklessInputSettlerEscrow.SignatureAndInputsNotEqual.selector);
+        settler.openFor(order, solver, abi.encodePacked(bytes1(0x01), abi.encode(new bytes[](1))));
+
+        vm.prank(anyone);
+        settler.openFor(order, solver, abi.encodePacked(bytes1(0x01), abi.encode(signatures)));
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+        assertEq(anotherToken.balanceOf(address(settler)), AMOUNT / 2);
+    }
+
+    /// @dev An order without outputs can be opened, as in InputSettlerEscrow, but never finalised: it is refunded.
+    function test_no_outputs_is_refunded() external {
+        StandardOrder memory order = _order(AMOUNT);
+        order.outputs = new MandateOutput[](0);
+        _open(order);
+
+        vm.expectRevert();
+        settler.finalise(order, new InputSettlerBase.SolveParams[](0), recipientId);
+
+        vm.warp(uint256(expires) + 1);
+        settler.refund(order);
+        assertEq(token.balanceOf(solver), AMOUNT);
+    }
+
+    // --- Native inputs --- //
+
+    /// @dev A native and an ERC-20 input, opened by the sponsor with exactly the native amount, are paid out.
+    function test_native_and_erc20_inputs_open_and_finalise() external {
+        StandardOrder memory order = _order(AMOUNT);
+        uint256[2][] memory inputs = new uint256[2][](2);
+        inputs[0] = [uint256(0), AMOUNT / 2];
+        inputs[1] = [uint256(uint160(address(token))), AMOUNT];
+        order.inputs = inputs;
+        _fund(token, solver, AMOUNT);
+        vm.deal(solver, AMOUNT / 2);
+
+        vm.prank(solver);
+        settler.openFor{ value: AMOUNT / 2 }(order, solver, hex"");
+        assertEq(address(settler).balance, AMOUNT / 2);
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+
+        vm.prank(anyone);
+        settler.finalise(order, _solveParams(), recipientId);
+        assertEq(recipient.balance, AMOUNT / 2);
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(address(settler).balance, 0);
+    }
+
+    /// @dev msg.value has to be exactly the sum of the native inputs, on both paths that take it.
+    function test_open_revert_native_value_not_exact(
+        uint256 value
+    ) external {
+        vm.assume(value != AMOUNT && value <= 10 * AMOUNT);
         StandardOrder memory order = _order(address(0), AMOUNT, alwaysYesOracle);
-        _assertOpenReverts(order, abi.encodeWithSelector(HooklessInputSettlerEscrow.NativeTokenNotSupported.selector));
+        vm.deal(solver, 2 * value);
+
+        vm.startPrank(solver);
+        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.InvalidNativeValue.selector, AMOUNT, value));
+        settler.open{ value: value }(order);
+        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.InvalidNativeValue.selector, AMOUNT, value));
+        settler.openFor{ value: value }(order, solver, hex"");
+        vm.stopPrank();
+        assertEq(address(settler).balance, 0);
+    }
+
+    /// @dev An ERC-20 order takes no value either.
+    function test_open_revert_value_without_native_input() external {
+        StandardOrder memory order = _order(AMOUNT);
+        _fund(token, solver, AMOUNT);
+        vm.deal(solver, 1);
+
+        vm.prank(solver);
+        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.InvalidNativeValue.selector, 0, 1));
+        settler.open{ value: 1 }(order);
+    }
+
+    /// @dev Native value is never pulled by a signature, and value sent with a signature is rejected.
+    function test_open_for_signature_revert_native() external {
+        StandardOrder memory order = _order(address(0), AMOUNT, alwaysYesOracle);
+        vm.deal(anyone, 1);
+
+        vm.startPrank(anyone);
+        vm.expectRevert(HooklessInputSettlerEscrow.NativeTokenNotSupported.selector);
+        settler.openFor(order, solver, abi.encodePacked(bytes1(0x00), new bytes(65)));
+        vm.expectRevert(HooklessInputSettlerEscrow.NativeTokenNotSupported.selector);
+        settler.openFor(order, solver, abi.encodePacked(bytes1(0x01), new bytes(65)));
+        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.InvalidNativeValue.selector, 0, 1));
+        settler.openFor{ value: 1 }(order, solver, abi.encodePacked(bytes1(0x00), new bytes(65)));
+        vm.stopPrank();
+    }
+
+    /// @dev Force-fed value is not counted for an order: msg.value alone funds native inputs.
+    function test_open_native_ignores_forced_balance() external {
+        StandardOrder memory order = _order(address(0), AMOUNT, alwaysYesOracle);
+        vm.deal(address(settler), 7);
+        vm.deal(solver, AMOUNT);
+
+        vm.prank(solver);
+        settler.open{ value: AMOUNT }(order);
+        assertEq(address(settler).balance, AMOUNT + 7);
+
+        vm.warp(uint256(expires) + 1);
+        settler.refund(order);
+        assertEq(solver.balance, AMOUNT);
+        assertEq(address(settler).balance, 7);
+    }
+
+    /// @dev A solver that cannot receive native value cannot be finalised to. The order is refunded at expiry.
+    function test_finalise_revert_solver_rejects_native() external {
+        address rejecting = address(new HooklessNoNativeReceiver());
+        bytes32 rejectingId = rejecting.toIdentifier();
+        StandardOrder memory order = _order(address(0), AMOUNT, alwaysYesOracle);
+        vm.deal(solver, AMOUNT);
+        vm.prank(solver);
+        settler.open{ value: AMOUNT }(order);
+
+        vm.expectRevert();
+        settler.finalise(order, _solveParams(rejectingId, fillDeadline), rejectingId);
+        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
+
+        vm.warp(uint256(expires) + 1);
+        settler.refund(order);
+        assertEq(solver.balance, AMOUNT);
     }
 
     function test_open_revert_dirty_token(
@@ -725,47 +929,61 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         assertEq(token.balanceOf(address(settler)), AMOUNT);
     }
 
-    /// @dev A solver identifier that is not an address is never truncated into one. The order cannot be finalised and
-    /// its input is refunded once it expires.
-    function test_finalise_revert_solver_not_an_address(
+    /// @dev As in InputSettlerEscrow, a solver identifier is paid to the address in its rightmost 20 bytes. Its
+    /// leftmost 12 bytes still count for the proof and for `destination`, which has to be the attested identifier.
+    function test_finalise_pays_rightmost_20_bytes_of_solver(
         uint96 dirt,
         address account,
         address caller
     ) external {
         vm.assume(dirt != 0);
+        vm.assume(account != address(0) && account != address(settler));
         bytes32 dirtyId = bytes32(uint256(dirt) << 160 | uint160(account));
+        bytes32 truncatedId = account.toIdentifier();
         StandardOrder memory order = _order(address(token), AMOUNT, address(this));
         _open(order);
         _attest(order, dirtyId, fillDeadline);
-        _attest(order, bytes32(0), fillDeadline);
 
         vm.startPrank(caller);
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.SolverNotAnAddress.selector, dirtyId));
-        settler.finalise(order, _solveParams(dirtyId, fillDeadline), dirtyId);
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.SolverNotAnAddress.selector, dirtyId));
-        settler.finalise(order, _solveParams(dirtyId, fillDeadline), dirtyId, hex"");
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.SolverNotAnAddress.selector, bytes32(0)));
-        settler.finalise(order, _solveParams(bytes32(0), fillDeadline), bytes32(0));
-
-        // The address in the rightmost 20 bytes is not a destination either.
-        bytes32 truncatedId = account.toIdentifier();
         vm.expectRevert(
             abi.encodeWithSelector(HooklessInputSettlerEscrow.DestinationNotSolver.selector, dirtyId, truncatedId)
         );
         settler.finalise(order, _solveParams(dirtyId, fillDeadline), truncatedId);
-        // The oracle attested the identifier of no address but the zero address.
-        if (account != address(0)) {
-            vm.expectRevert(InvalidProofSeries.selector);
-            settler.finalise(order, _solveParams(truncatedId, fillDeadline), truncatedId);
-        }
+        // The oracle attested the dirty identifier, not the address it is cut to.
+        vm.expectRevert(InvalidProofSeries.selector);
+        settler.finalise(order, _solveParams(truncatedId, fillDeadline), truncatedId);
+
+        uint256 balanceBefore = token.balanceOf(account);
+        settler.finalise(order, _solveParams(dirtyId, fillDeadline), dirtyId);
         vm.stopPrank();
 
-        assertEq(token.balanceOf(address(settler)), AMOUNT);
+        assertEq(token.balanceOf(account) - balanceBefore, AMOUNT);
+        assertEq(token.balanceOf(address(settler)), 0);
+        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Claimed);
+    }
+
+    /// @dev A solver identifier whose rightmost 20 bytes are 0 cannot be finalised to, whatever its leftmost 12 bytes.
+    /// The order's input is refunded once it expires.
+    function test_finalise_revert_solver_address_zero(
+        uint96 dirt,
+        address caller
+    ) external {
+        bytes32 zeroAddressId = bytes32(uint256(dirt) << 160);
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        _open(order);
+        _attest(order, zeroAddressId, fillDeadline);
+
+        vm.startPrank(caller);
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        settler.finalise(order, _solveParams(zeroAddressId, fillDeadline), zeroAddressId);
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        settler.finalise(order, _solveParams(zeroAddressId, fillDeadline), zeroAddressId, hex"");
+        vm.stopPrank();
         _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
 
         vm.warp(uint256(expires) + 1);
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerEscrow.SolverNotAnAddress.selector, dirtyId));
-        settler.finalise(order, _solveParams(dirtyId, fillDeadline), dirtyId);
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        settler.finalise(order, _solveParams(zeroAddressId, fillDeadline), zeroAddressId);
 
         vm.prank(caller);
         settler.refund(order);
@@ -1162,15 +1380,13 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         assertEq(hookToken.balanceOf(address(settler)), AMOUNT);
     }
 
-    /// @dev No order function takes native value.
-    function test_order_functions_are_not_payable() external {
+    /// @dev Finalise and refund take no native value.
+    function test_finalise_and_refund_are_not_payable() external {
         StandardOrder memory order = _order(AMOUNT);
-        _fund(token, solver, AMOUNT);
-        vm.deal(solver, 5);
+        _open(order);
+        vm.deal(solver, 3);
 
-        bytes[5] memory calls = [
-            abi.encodeCall(settler.open, (order)),
-            abi.encodeCall(settler.openFor, (order, solver, hex"")),
+        bytes[3] memory calls = [
             abi.encodeCall(IFinalise.finalise, (order, _solveParams(), recipientId)),
             abi.encodeCall(IInputSettlerEscrow.finalise, (order, _solveParams(), recipientId, hex"")),
             abi.encodeCall(settler.refund, (order))
@@ -1182,9 +1398,6 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
             assertFalse(success);
             assertEq(returnData.length, 0);
         }
-        // The same call opens the order without value.
-        (bool opened,) = address(settler).call(calls[0]);
-        assertTrue(opened);
         vm.stopPrank();
         assertEq(address(settler).balance, 0);
     }

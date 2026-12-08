@@ -18,17 +18,17 @@ interface IHooklessInputSettlerEscrow {
 
     function open(
         StandardOrder calldata order
-    ) external;
+    ) external payable;
 
     function openFor(
         StandardOrder calldata order,
         address sponsor,
         bytes calldata signature
-    ) external;
+    ) external payable;
 
     /**
-     * @notice Finalises a proven order, paying its input to the solver the input oracle attested for the fill of its
-     * output. Anyone can call this function.
+     * @notice Finalises a proven order, paying its inputs to the solver the input oracle attested for the fill of its
+     * first output. Anyone can call this function.
      * @param destination Has to be the attested solver, `solveParams[0].solver`.
      */
     function finalise(

@@ -324,11 +324,6 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         bytes32 destination
     ) internal pure virtual returns (bytes memory);
 
-    /// @dev The error of a finalise whose attested solver is not an address.
-    function _solverNotAnAddressError(
-        bytes32 solverId
-    ) internal pure virtual returns (bytes memory);
-
     /// @dev The error of a finalise of an order that has been finalised.
     function _finalisedError() internal pure virtual returns (bytes memory);
 
@@ -716,29 +711,27 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         assertEq(_locked(), 0);
     }
 
-    /// @dev An output that is exclusive to an identifier that is not an address of this chain is proven by the
-    /// oracle and cannot be finalised: the settler does not pay the 20 bytes an address would be cut from.
-    function test_output_exclusive_to_an_identifier_that_is_not_an_address_returns_to_solver() external {
+    /// @dev An output that is exclusive to an identifier with any of its leftmost 12 bytes set is proven by the oracle
+    /// for that identifier. As in InputSettlerEscrow, the settler pays the address in its rightmost 20 bytes.
+    function test_output_exclusive_to_a_dirty_identifier_pays_its_rightmost_20_bytes() external {
         Payment memory payment = _paymentA();
-        bytes32 notAnAddress = bytes32(uint256(1) << 160 | uint160(user));
-        StandardOrder memory order = _order(_output(payment, _context(notAnAddress)), 0);
+        bytes32 dirtyId = bytes32(uint256(1) << 160 | uint160(user));
+        StandardOrder memory order = _order(_output(payment, _context(dirtyId)), 0);
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _orderId(order);
         _lock(order);
 
         _mine(payment);
         _prove(orderId, output, payment);
-        assertTrue(_isAttested(orderId, output, notAnAddress, payment.blockTime));
+        assertTrue(_isAttested(orderId, output, dirtyId, payment.blockTime));
 
-        vm.expectRevert(_solverNotAnAddressError(notAnAddress));
-        _finalise(order, notAnAddress, payment.blockTime, notAnAddress);
-        vm.expectRevert(_notSolverError(notAnAddress, _id(user)));
-        _finalise(order, notAnAddress, payment.blockTime, _id(user));
+        vm.expectRevert(_notSolverError(dirtyId, _id(user)));
+        _finalise(order, dirtyId, payment.blockTime, _id(user));
         _assertNotFinalisable(order, user, payment.blockTime);
 
-        _reclaim(order);
-        assertEq(_balance(_solver()), AMOUNT);
-        assertEq(_balance(user), 0);
+        _finalise(order, dirtyId, payment.blockTime, dirtyId);
+        assertEq(_balance(user), AMOUNT);
+        assertEq(_locked(), 0);
     }
 
     /// @dev The payment is proven to the oracle the output names, which is not the oracle the order asks.

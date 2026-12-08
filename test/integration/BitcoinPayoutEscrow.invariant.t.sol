@@ -202,8 +202,9 @@ contract BitcoinPayoutEscrowHandler is CommonBase {
 contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
     uint256 constant NUM_ORDERS = 8;
     uint256 constant NUM_USERS = 3;
-    /// @dev Index of the order whose output is exclusive to an identifier that is not an address.
-    uint256 constant NOT_AN_ADDRESS_ORDER = 5;
+    /// @dev Index of the order whose output is exclusive to an identifier with dirty leftmost 12 bytes. Its user is
+    /// still paid: the settler pays the address in the rightmost 20 bytes.
+    uint256 constant DIRTY_ID_ORDER = 5;
     /// @dev Index of the order whose output is open. Nobody claims it, so it is never proven.
     uint256 constant OPEN_OUTPUT_ORDER = 6;
     /// @dev Index of the order whose fill deadline is before the timestamp of the block of the payment.
@@ -233,8 +234,7 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
 
         // Orders that differ in user, deadlines and amount.
         for (uint256 i; i < NUM_ORDERS; ++i) {
-            bytes memory context = _context(users[i % NUM_USERS]);
-            if (i == NOT_AN_ADDRESS_ORDER) context = _context(bytes32(uint256(1) << 160 | uint160(users[0])));
+            bytes memory context = _context(_exclusiveFor(i));
             if (i == OPEN_OUTPUT_ORDER) context = hex"";
             uint32 fillDeadline = OPEN_TIME + 2 hours;
             if (i == LATE_ORDER) fillDeadline = PAYMENT_TIME - 1;
@@ -275,6 +275,14 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
         return (index + 1) * 1e18;
     }
 
+    /// @dev The identifier the output of an order is exclusive to.
+    function _exclusiveFor(
+        uint256 index
+    ) internal view returns (bytes32 id) {
+        id = _id(users[index % NUM_USERS]);
+        if (index == DIRTY_ID_ORDER) id = bytes32(uint256(1) << 160) | id;
+    }
+
     /// @dev The escrow holds exactly the inputs of its Deposited orders. Every input that left it went to the user
     /// its order's output is exclusive to, if the order was finalised, and to the solver if it was refunded. An
     /// order is only finalised once the oracle holds its fill by that user and only refunded after it has expired.
@@ -295,8 +303,8 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
                 refunded += _amount(i);
             }
             if (status == IHooklessInputSettlerEscrow.OrderStatus.Claimed) {
-                assertTrue(i != NOT_AN_ADDRESS_ORDER && i != OPEN_OUTPUT_ORDER && i != LATE_ORDER, "not finalisable");
-                assertTrue(_isAttested(orderId, order.outputs[0], _id(users[i % NUM_USERS]), PAYMENT_TIME), "unproven");
+                assertTrue(i != OPEN_OUTPUT_ORDER && i != LATE_ORDER, "not finalisable");
+                assertTrue(_isAttested(orderId, order.outputs[0], _exclusiveFor(i), PAYMENT_TIME), "unproven");
                 paid[i % NUM_USERS] += _amount(i);
             }
         }
