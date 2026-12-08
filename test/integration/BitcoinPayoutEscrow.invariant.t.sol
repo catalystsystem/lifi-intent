@@ -223,7 +223,7 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
     function setUp() public {
         _deployBitcoin();
         token = new MockERC20("Mock ERC20", "MOCK", 18);
-        escrow = new HooklessInputSettlerEscrow();
+        escrow = new HooklessInputSettlerEscrow(address(0));
 
         Payment memory payment = _paymentA();
         handler = new BitcoinPayoutEscrowHandler(escrow, bitcoinOracle, token, solver, payment, OPEN_TIME);

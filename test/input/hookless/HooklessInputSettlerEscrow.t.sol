@@ -2,10 +2,12 @@
 pragma solidity ^0.8.26;
 
 import { InputSettlerBase } from "../../../src/input/InputSettlerBase.sol";
+import { InputSettlerPurchase } from "../../../src/input/InputSettlerPurchase.sol";
 import { InputSettlerEscrow } from "../../../src/input/escrow/InputSettlerEscrow.sol";
 import { HooklessInputSettlerEscrow } from "../../../src/input/hookless/HooklessInputSettlerEscrow.sol";
+import { PurchaseFee } from "../../../src/input/hookless/PurchaseFee.sol";
 import { MandateOutput } from "../../../src/input/types/MandateOutputType.sol";
-import { OrderPurchase, OrderPurchaseType } from "../../../src/input/types/OrderPurchaseType.sol";
+import { OrderPurchase } from "../../../src/input/types/OrderPurchaseType.sol";
 import { StandardOrder } from "../../../src/input/types/StandardOrderType.sol";
 import { IInputSettlerEscrow } from "../../../src/interfaces/IInputSettlerEscrow.sol";
 import { LibAddress } from "../../../src/libs/LibAddress.sol";
@@ -18,9 +20,12 @@ import {
 } from "../../mocks/HooklessEscrowMocks.sol";
 import { MockERC20 } from "../../mocks/MockERC20.sol";
 import { InputSettlerEscrowTestBase } from "../escrow/InputSettlerEscrow.base.t.sol";
+import { Ownable } from "solady/auth/Ownable.sol";
 
 /// @dev Exposes the Permit2 address the settler collects through.
 contract HooklessInputSettlerEscrowExposed is HooklessInputSettlerEscrow {
+    constructor() HooklessInputSettlerEscrow(address(0)) { }
+
     function exposedPermit2() external pure returns (address) {
         return address(_PERMIT2());
     }
@@ -45,6 +50,7 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
 
     address recipient = makeAddr("recipient");
     address anyone = makeAddr("anyone");
+    address feeOwner = makeAddr("feeOwner");
     bytes32 recipientId;
 
     uint32 fillDeadline;
@@ -52,7 +58,7 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
 
     function setUp() public override {
         super.setUp();
-        settler = new HooklessInputSettlerEscrow();
+        settler = new HooklessInputSettlerEscrow(feeOwner);
         recipientId = recipient.toIdentifier();
 
         fillDeadline = uint32(vm.getBlockTimestamp()) + 1 hours;
@@ -1203,83 +1209,256 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
 
     // --- Purchase --- //
 
-    /// @dev Signs `orderPurchase` for this settler. External to read the purchase from calldata.
-    function purchaseSignature(
-        uint256 privateKey,
-        OrderPurchase calldata orderPurchase
-    ) external view returns (bytes memory) {
-        bytes32 digest = keccak256(
-            abi.encodePacked("\x19\x01", settler.DOMAIN_SEPARATOR(), OrderPurchaseType.hashOrderPurchase(orderPurchase))
-        );
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, digest);
-        return bytes.concat(r, s, bytes1(v));
+    uint64 constant MAX_FEE = 10 ** 16;
+
+    /// @dev Sets the purchase fee through its delay, then moves the order deadlines to the new time.
+    function _setPurchaseFee(
+        uint64 fee
+    ) internal {
+        vm.prank(feeOwner);
+        settler.setPurchaseFee(fee);
+        vm.warp(block.timestamp + 7 days);
+        settler.applyPurchaseFee();
+        fillDeadline = uint32(block.timestamp) + 1 hours;
+        expires = fillDeadline + PROOF_WINDOW;
     }
 
-    /// @dev `seller`, the solver credited for the fill, sells the order to `purchaser`, which pays `seller` the input.
+    function _fee(
+        uint256 amount,
+        uint64 fee
+    ) internal pure returns (uint256) {
+        return amount * fee / 10 ** 18;
+    }
+
+    /// @dev `purchaser` buys `order` from `solverId` with ERC-20 `token` inputs.
     function _purchase(
         StandardOrder memory order,
-        address seller,
-        uint256 sellerKey,
-        uint32 timeToBuy
+        bytes32 solverId
     ) internal {
-        OrderPurchase memory orderPurchase = OrderPurchase({
-            orderId: settler.orderIdentifier(order),
-            destination: seller,
-            callData: hex"",
-            discount: 0,
-            timeToBuy: timeToBuy
-        });
-        bytes memory signature = this.purchaseSignature(sellerKey, orderPurchase);
-
         token.mint(purchaser, AMOUNT);
         vm.prank(purchaser);
-        token.approve(address(settler), AMOUNT);
+        token.approve(address(settler), type(uint256).max);
         vm.prank(purchaser);
-        settler.purchaseOrder(
-            orderPurchase, order, seller.toIdentifier(), purchaser.toIdentifier(), type(uint256).max, signature
-        );
-        assertEq(token.balanceOf(seller), AMOUNT);
+        settler.purchaseOrder(order, solverId, purchaser, type(uint256).max);
     }
 
-    /// @dev An order bought in time is finalised by anyone to the purchaser, and no longer to the solver.
-    function test_purchased_order_is_finalised_to_the_purchaser() external {
-        (address seller, uint256 sellerKey) = makeAddrAndKey("seller");
-        StandardOrder memory order = _order(AMOUNT);
-        _open(order);
-        _purchase(order, seller, sellerKey, 1 hours);
-        InputSettlerBase.SolveParams[] memory solveParams = _solveParams(seller.toIdentifier(), uint32(block.timestamp));
+    /// @dev The purchaser pays the input: the solver less the fee, the owner the fee. Anyone then finalises the order
+    /// to the purchaser.
+    function test_purchase(
+        uint64 fee,
+        uint128 amount
+    ) external {
+        fee = uint64(bound(fee, 0, MAX_FEE));
+        _setPurchaseFee(fee);
+        StandardOrder memory order = _order(address(token), amount, alwaysYesOracle);
+        bytes32 orderId = _open(order);
+        token.mint(purchaser, amount);
+        vm.prank(purchaser);
+        token.approve(address(settler), amount);
+
+        vm.expectEmit();
+        emit InputSettlerPurchase.OrderPurchased(orderId, recipientId, purchaser.toIdentifier());
+        vm.prank(purchaser);
+        settler.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+        assertEq(token.balanceOf(recipient), amount - _fee(amount, fee));
+        assertEq(token.balanceOf(feeOwner), _fee(amount, fee));
+        assertEq(token.balanceOf(purchaser), 0);
 
         vm.prank(anyone);
         vm.expectRevert(
             abi.encodeWithSelector(
-                HooklessInputSettlerEscrow.DestinationNotOrderOwner.selector,
-                purchaser.toIdentifier(),
-                seller.toIdentifier()
+                HooklessInputSettlerEscrow.DestinationNotOrderOwner.selector, purchaser.toIdentifier(), recipientId
             )
         );
-        settler.finalise(order, solveParams, seller.toIdentifier(), hex"");
+        settler.finalise(order, _solveParams(), recipientId, hex"");
 
         vm.prank(anyone);
-        settler.finalise(order, solveParams, purchaser.toIdentifier(), hex"");
+        settler.finalise(order, _solveParams(), purchaser.toIdentifier(), hex"");
         _assertStatus(order, InputSettlerEscrow.OrderStatus.Claimed);
-        assertEq(token.balanceOf(purchaser), AMOUNT);
-        assertEq(token.balanceOf(seller), AMOUNT);
+        assertEq(token.balanceOf(purchaser), amount);
+        assertEq(token.balanceOf(recipient), amount - _fee(amount, fee));
+        assertEq(token.balanceOf(feeOwner), _fee(amount, fee));
         assertEq(token.balanceOf(address(settler)), 0);
     }
 
-    /// @dev An order bought after its fill, by more than `timeToBuy`, is still finalised to the solver.
-    function test_purchased_too_late_is_finalised_to_the_solver() external {
-        (address seller, uint256 sellerKey) = makeAddrAndKey("seller");
+    /// @dev Native inputs are paid with msg.value, which has to be exactly their sum.
+    function test_purchase_native_and_erc20_inputs() external {
+        _setPurchaseFee(MAX_FEE);
         StandardOrder memory order = _order(AMOUNT);
-        _open(order);
-        uint32 fillTime = uint32(block.timestamp);
-        vm.warp(uint256(fillTime) + 2);
-        _purchase(order, seller, sellerKey, 1);
+        uint256[2][] memory inputs = new uint256[2][](3);
+        inputs[0] = [uint256(0), AMOUNT / 2];
+        inputs[1] = [uint256(uint160(address(token))), AMOUNT];
+        inputs[2] = [uint256(0), 1];
+        order.inputs = inputs;
+        _fund(token, solver, AMOUNT);
+        vm.deal(solver, AMOUNT / 2 + 1);
+        vm.prank(solver);
+        settler.open{ value: AMOUNT / 2 + 1 }(order);
+        // Native value the escrow holds for other orders is not spent on a purchase.
+        vm.deal(address(settler), address(settler).balance + AMOUNT);
+
+        uint256 nativePrice = AMOUNT / 2 + 1;
+        token.mint(purchaser, AMOUNT);
+        vm.deal(purchaser, nativePrice + 1);
+        vm.startPrank(purchaser);
+        token.approve(address(settler), AMOUNT);
+        vm.expectRevert(
+            abi.encodeWithSelector(InputSettlerEscrow.InvalidNativeValue.selector, nativePrice, nativePrice - 1)
+        );
+        settler.purchaseOrder{ value: nativePrice - 1 }(order, recipientId, purchaser, type(uint256).max);
+        vm.expectRevert(
+            abi.encodeWithSelector(InputSettlerEscrow.InvalidNativeValue.selector, nativePrice, nativePrice + 1)
+        );
+        settler.purchaseOrder{ value: nativePrice + 1 }(order, recipientId, purchaser, type(uint256).max);
+        settler.purchaseOrder{ value: nativePrice }(order, recipientId, purchaser, type(uint256).max);
+        vm.stopPrank();
+        // The fee on 1 wei rounds down to 0.
+        assertEq(recipient.balance, nativePrice - _fee(AMOUNT / 2, MAX_FEE));
+        assertEq(feeOwner.balance, _fee(AMOUNT / 2, MAX_FEE));
+        assertEq(token.balanceOf(recipient), AMOUNT - _fee(AMOUNT, MAX_FEE));
+        assertEq(token.balanceOf(feeOwner), _fee(AMOUNT, MAX_FEE));
+        assertEq(address(settler).balance, AMOUNT / 2 + 1 + AMOUNT);
 
         vm.prank(anyone);
-        settler.finalise(order, _solveParams(seller.toIdentifier(), fillTime), seller.toIdentifier(), hex"");
-        assertEq(token.balanceOf(seller), 2 * AMOUNT);
+        settler.finalise(order, _solveParams(), purchaser.toIdentifier(), hex"");
+        assertEq(purchaser.balance, 1 + AMOUNT / 2 + 1);
+        assertEq(address(settler).balance, AMOUNT);
+    }
+
+    /// @dev Once the owner is renounced, purchases take no fee.
+    function test_purchase_without_owner_takes_no_fee() external {
+        _setPurchaseFee(MAX_FEE);
+        vm.prank(feeOwner);
+        settler.renounceOwnership();
+        StandardOrder memory order = _order(AMOUNT);
+        _open(order);
+        _purchase(order, recipientId);
+        assertEq(token.balanceOf(recipient), AMOUNT);
+    }
+
+    /// @dev A purchase from another solver than the one credited for the fill does not change the order owner.
+    function test_purchase_from_another_solver_is_skipped() external {
+        StandardOrder memory order = _order(AMOUNT);
+        _open(order);
+        _purchase(order, anyone.toIdentifier());
+        assertEq(token.balanceOf(anyone), AMOUNT);
+
+        vm.prank(anyone);
+        settler.finalise(order, _solveParams(), recipientId, hex"");
+        assertEq(token.balanceOf(recipient), AMOUNT);
         assertEq(token.balanceOf(purchaser), 0);
+    }
+
+    function test_purchase_revert_already_purchased() external {
+        StandardOrder memory order = _order(AMOUNT);
+        _open(order);
+        _purchase(order, recipientId);
+
+        token.mint(purchaser, AMOUNT);
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerPurchase.AlreadyPurchased.selector);
+        settler.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+        // Another encoding of the same solver is the same purchase.
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerPurchase.AlreadyPurchased.selector);
+        settler.purchaseOrder(order, bytes32(uint256(1) << 160) | recipientId, purchaser, type(uint256).max);
+    }
+
+    function test_purchase_revert_invalid() external {
+        StandardOrder memory order = _order(AMOUNT);
+        token.mint(purchaser, AMOUNT);
+        vm.prank(purchaser);
+        token.approve(address(settler), AMOUNT);
+
+        vm.startPrank(purchaser);
+        // Not opened.
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        settler.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+        vm.stopPrank();
+        _open(order);
+        vm.startPrank(purchaser);
+        vm.expectRevert(InputSettlerPurchase.InvalidPurchaser.selector);
+        settler.purchaseOrder(order, recipientId, address(0), type(uint256).max);
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        settler.purchaseOrder(order, bytes32(uint256(1) << 160), purchaser, type(uint256).max);
+        vm.expectRevert(InputSettlerPurchase.Expired.selector);
+        settler.purchaseOrder(order, recipientId, purchaser, block.timestamp - 1);
+        vm.stopPrank();
+
+        vm.warp(expires);
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerBase.TimestampPassed.selector);
+        settler.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+    }
+
+    function test_purchase_revert_finalised() external {
+        StandardOrder memory order = _order(AMOUNT);
+        _open(order);
+        settler.finalise(order, _solveParams(), recipientId, hex"");
+
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        settler.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+    }
+
+    function test_signed_purchase_reverts() external {
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        OrderPurchase memory orderPurchase =
+            OrderPurchase({ orderId: orderId, destination: recipient, callData: hex"", discount: 0, timeToBuy: 0 });
+
+        vm.prank(purchaser);
+        vm.expectRevert(HooklessInputSettlerEscrow.SignedPurchaseNotSupported.selector);
+        InputSettlerEscrow(address(settler))
+            .purchaseOrder(orderPurchase, order, recipientId, purchaser.toIdentifier(), type(uint256).max, hex"");
+    }
+
+    // --- Purchase fee --- //
+
+    function test_purchase_fee_only_owner_with_delay_and_bound() external {
+        vm.prank(anyone);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        settler.setPurchaseFee(1);
+
+        vm.prank(feeOwner);
+        vm.expectRevert(PurchaseFee.PurchaseFeeTooHigh.selector);
+        settler.setPurchaseFee(MAX_FEE + 1);
+
+        vm.prank(feeOwner);
+        settler.setPurchaseFee(MAX_FEE);
+        vm.warp(block.timestamp + 7 days - 1);
+        vm.expectRevert(PurchaseFee.PurchaseFeeChangeNotReady.selector);
+        settler.applyPurchaseFee();
+        assertEq(settler.purchaseFee(), 0);
+
+        vm.warp(block.timestamp + 1);
+        vm.prank(anyone);
+        settler.applyPurchaseFee();
+        assertEq(settler.purchaseFee(), MAX_FEE);
+    }
+
+    /// @dev Settling the order from within the payment of its purchase fails the purchase.
+    /// forge-config: default.fuzz.runs = 32
+    function test_purchase_revert_settled_during_payment(
+        bool beforeTransfer
+    ) external {
+        (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
+        _open(order);
+        hookToken.mint(purchaser, AMOUNT);
+        vm.prank(purchaser);
+        hookToken.approve(address(settler), AMOUNT);
+        hookToken.setHook(
+            address(settler),
+            abi.encodeCall(IInputSettlerEscrow.finalise, (order, _solveParams(), purchaser.toIdentifier(), hex"")),
+            beforeTransfer
+        );
+
+        // The purchase is recorded before the payment, so the nested finalise pays the purchaser.
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerEscrow.ReentrancyDetected.selector);
+        settler.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+        assertEq(hookToken.balanceOf(purchaser), AMOUNT);
     }
 
     // --- Reentrancy --- //
