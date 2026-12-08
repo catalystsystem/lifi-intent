@@ -11,7 +11,8 @@ import { InputSettlerCompactTestBase } from "../compact/InputSettlerCompact.base
 
 /// @dev `solver` is `order.user`, the sponsor: it deposits and signs. `recipient` is who the input oracle credits for
 /// the fill of the order's output, the solver in the settler's terms, and is paid the input. `other` and `caller` are
-/// unrelated to the order. `alwaysYesOracle` attests every fill for every solver.
+/// unrelated to the order. `feeOwner` owns the settler and is paid the purchase fee. `alwaysYesOracle` attests every
+/// fill for every solver.
 contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
     event Finalised(bytes32 indexed orderId, bytes32 solver, bytes32 destination);
 
@@ -33,6 +34,7 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
     address recipient = makeAddr("recipient");
     address other = makeAddr("other");
     address caller = makeAddr("caller");
+    address feeOwner = makeAddr("feeOwner");
     bytes32 recipientId = bytes32(uint256(uint160(recipient)));
     bytes32 otherId = bytes32(uint256(uint160(other)));
 
@@ -40,7 +42,7 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
         super.setUp();
         vm.warp(NOW);
 
-        hookless = new HooklessInputSettlerCompact(address(theCompact));
+        hookless = new HooklessInputSettlerCompact(address(theCompact), feeOwner);
     }
 
     // --- Orders --- //
@@ -172,7 +174,7 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
     ) internal {
         bytes memory signatures = _signatures(order);
         vm.prank(caller);
-        hookless.finalise(order, signatures, _solveParams(solverId, NOW), solverId);
+        hookless.finalise(order, signatures, _solveParams(solverId, NOW), solverId, hex"");
     }
 
     function _withLockTag(

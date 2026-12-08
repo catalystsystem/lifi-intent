@@ -2,10 +2,16 @@
 pragma solidity ^0.8.26;
 
 import { InputSettlerBase } from "../../../src/input/InputSettlerBase.sol";
+import { InputSettlerPurchase } from "../../../src/input/InputSettlerPurchase.sol";
+import { InputSettlerCompact } from "../../../src/input/compact/InputSettlerCompact.sol";
 import { HooklessInputSettlerCompact } from "../../../src/input/hookless/HooklessInputSettlerCompact.sol";
+import { PurchaseFee } from "../../../src/input/hookless/PurchaseFee.sol";
 import { MandateOutput } from "../../../src/input/types/MandateOutputType.sol";
+import { OrderPurchase } from "../../../src/input/types/OrderPurchaseType.sol";
 import { StandardOrder } from "../../../src/input/types/StandardOrderType.sol";
-import { IHooklessInputSettlerCompact } from "../../../src/interfaces/IHooklessInputSettlerCompact.sol";
+import { LibAddress } from "../../../src/libs/LibAddress.sol";
+import { MockERC20 } from "../../mocks/MockERC20.sol";
+import { Ownable } from "solady/auth/Ownable.sol";
 
 import { RefEncodingLib } from "test/util/RefEncodingLib.sol";
 
@@ -13,22 +19,16 @@ import { HooklessCompactERC1271Wallet } from "../../mocks/HooklessCompactERC1271
 import { HooklessCompactEmissary } from "../../mocks/HooklessCompactEmissary.sol";
 import { HooklessCompactOracle } from "../../mocks/HooklessCompactOracle.sol";
 import { HooklessCompactReentrantAllocator } from "../../mocks/HooklessCompactReentrantAllocator.sol";
+import { HooklessHookERC20 } from "../../mocks/HooklessEscrowMocks.sol";
 import { HooklessInputSettlerCompactTestBase } from "./HooklessInputSettlerCompact.base.t.sol";
 
-/// @dev `finalise` without a call. It shares its name with the overload that takes one, so it needs an interface that
-/// declares only it to be named.
-interface IFinalise {
-    function finalise(
-        StandardOrder calldata order,
-        bytes calldata signatures,
-        InputSettlerBase.SolveParams[] calldata solveParams,
-        bytes32 destination
-    ) external;
-}
-
 contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase {
+    using LibAddress for address;
+
     function test_constructor() external view {
         assertEq(address(hookless.COMPACT()), address(theCompact));
+        assertEq(hookless.owner(), feeOwner);
+        assertEq(hookless.purchaseFee(), 0);
 
         (, string memory name, string memory version,, address verifyingContract,,) = hookless.eip712Domain();
         assertEq(name, "OIFHooklessCompact");
@@ -44,7 +44,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         uint256 tokenId = order.inputs[0][0];
         bytes32 orderId = hookless.orderIdentifier(order);
         assertEq(theCompact.balanceOf(solver, tokenId), AMOUNT);
-        assertEq(uint8(hookless.orderStatus(orderId)), uint8(IHooklessInputSettlerCompact.OrderStatus.None));
+        assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.None));
 
         vm.expectEmit(address(hookless));
         emit Finalised(orderId, recipientId, recipientId);
@@ -56,7 +56,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         assertEq(token.balanceOf(address(hookless)), 0);
         assertEq(theCompact.balanceOf(solver, tokenId), 0);
         assertEq(theCompact.balanceOf(recipient, tokenId), 0);
-        assertEq(uint8(hookless.orderStatus(orderId)), uint8(IHooklessInputSettlerCompact.OrderStatus.Claimed));
+        assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.Claimed));
     }
 
     function test_finalise_amounts(
@@ -141,78 +141,51 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
 
         if (attested != recipient) {
             vm.expectRevert(HooklessCompactOracle.NotProven.selector);
-            hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+            hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
         }
 
         vm.expectEmit(address(hookless));
         emit Finalised(orderId, attestedId, attestedId);
         vm.prank(finaliser);
-        hookless.finalise(order, signatures, _solveParams(attestedId, NOW), attestedId);
+        hookless.finalise(order, signatures, _solveParams(attestedId, NOW), attestedId, hex"");
 
         assertEq(token.balanceOf(attested), balance + AMOUNT);
         assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), 0);
     }
 
-    /// @dev A solver identifier that is not an address is neither truncated into one nor read as an address with a
-    /// lock tag. The order cannot be finalised and the lock stays with its sponsor.
-    function test_finalise_revert_solver_not_an_address(
-        uint96 dirt,
-        address account,
-        address finaliser
-    ) external {
-        vm.assume(dirt != 0);
-        bytes32 dirtyId = bytes32(uint256(dirt) << 160 | uint160(account));
-        // Every fill is attested for every solver.
+    /// @dev As in InputSettlerCompact, the claimant is the destination as The Compact reads it: a lock tag in the
+    /// leftmost 12 bytes and the receiver. A solver whose identifier carries the lock tag of the order's lock is paid
+    /// the resource lock rather than the token.
+    function test_finalise_solver_with_lock_tag_is_paid_the_resource_lock() external {
         StandardOrder memory order = _order();
         uint256 tokenId = order.inputs[0][0];
-        bytes memory signatures = _signatures(order);
+        bytes32 tagged = _withLockTag(alwaysOkAllocatorLockTag, recipient);
 
-        vm.startPrank(finaliser);
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.SolverNotAnAddress.selector, dirtyId));
-        hookless.finalise(order, signatures, _solveParams(dirtyId, NOW), dirtyId);
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.SolverNotAnAddress.selector, dirtyId));
-        hookless.finalise(order, signatures, _solveParams(dirtyId, NOW), dirtyId, hex"");
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.SolverNotAnAddress.selector, bytes32(0)));
-        hookless.finalise(order, signatures, _solveParams(bytes32(0), NOW), bytes32(0));
+        _finalise(order, tagged);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(theCompact.balanceOf(recipient, tokenId), AMOUNT);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+    }
 
-        // The address in the rightmost 20 bytes is not a destination either.
-        bytes32 truncatedId = bytes32(uint256(uint160(account)));
-        vm.expectRevert(
-            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotSolver.selector, dirtyId, truncatedId)
-        );
-        hookless.finalise(order, signatures, _solveParams(dirtyId, NOW), truncatedId);
-        vm.stopPrank();
+    /// @dev A solver identifier whose leftmost 12 bytes are no lock tag The Compact knows cannot be claimed to, and one
+    /// whose rightmost 20 bytes are 0 is no destination. The lock stays with its sponsor.
+    function test_finalise_revert_solver_not_an_address(
+        address account
+    ) external {
+        vm.assume(account != address(0));
+        StandardOrder memory order = _order();
+        uint256 tokenId = order.inputs[0][0];
+        bytes32 dirtyId = bytes32(uint256(1) << 160 | uint160(account));
+
+        vm.expectRevert();
+        _finalise(order, dirtyId);
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        _finalise(order, bytes32(uint256(1) << 160));
 
         assertEq(theCompact.balanceOf(solver, tokenId), AMOUNT);
         assertEq(
-            uint8(hookless.orderStatus(hookless.orderIdentifier(order))),
-            uint8(IHooklessInputSettlerCompact.OrderStatus.None)
+            uint8(hookless.orderStatus(hookless.orderIdentifier(order))), uint8(InputSettlerCompact.OrderStatus.None)
         );
-    }
-
-    /// @dev A lock tag of a registered allocator in the leftmost 12 bytes is no exception: the solver is not paid
-    /// the resource lock under that tag. Once the order has expired the sponsor takes its tokens out of the lock.
-    function test_finalise_revert_solver_with_lock_tag() external {
-        StandardOrder memory order = _order();
-        uint256 tokenId = order.inputs[0][0];
-        bytes memory signatures = _signatures(order);
-        bytes32 tagged = _withLockTag(alwaysOkAllocatorLockTag, recipient);
-
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.SolverNotAnAddress.selector, tagged));
-        hookless.finalise(order, signatures, _solveParams(tagged, NOW), tagged);
-        vm.prank(recipient);
-        vm.expectRevert(abi.encodeWithSelector(HooklessInputSettlerCompact.SolverNotAnAddress.selector, tagged));
-        hookless.finalise(order, signatures, _solveParams(tagged, NOW), tagged);
-        assertEq(theCompact.balanceOf(recipient, tokenId), 0);
-
-        vm.warp(EXPIRES);
-        vm.prank(solver);
-        uint256 withdrawableAt = theCompact.enableForcedWithdrawal(tokenId);
-        vm.warp(withdrawableAt);
-        vm.prank(solver);
-        theCompact.forcedWithdrawal(tokenId, solver, AMOUNT);
-        assertEq(token.balanceOf(solver), AMOUNT);
-        assertEq(token.balanceOf(recipient), 0);
     }
 
     /// @dev The settler asks the order's input oracle for the fill of the single output, as the standard settlers do.
@@ -237,15 +210,17 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = _signatures(order);
         InputSettlerBase.SolveParams[] memory solveParams = _solveParams(NOW + 1);
         vm.expectRevert(HooklessCompactOracle.NotProven.selector);
-        hookless.finalise(order, signatures, solveParams, recipientId);
+        hookless.finalise(order, signatures, solveParams, recipientId, hex"");
 
         solveParams = _solveParams(otherId, NOW);
-        vm.expectRevert(HooklessCompactOracle.NotProven.selector);
-        hookless.finalise(order, signatures, solveParams, recipientId);
+        vm.expectRevert(
+            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, otherId, recipientId)
+        );
+        hookless.finalise(order, signatures, solveParams, recipientId, hex"");
         // Naming oneself as the solver pays nobody the oracle has not attested.
         vm.prank(other);
         vm.expectRevert(HooklessCompactOracle.NotProven.selector);
-        hookless.finalise(order, signatures, solveParams, otherId);
+        hookless.finalise(order, signatures, solveParams, otherId, hex"");
 
         _finalise(order, recipientId);
         assertEq(token.balanceOf(recipient), AMOUNT);
@@ -254,56 +229,28 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
     function test_finalise_revert_wrong_destination(
         bytes32 destination
     ) external {
-        vm.assume(destination != recipientId);
-        StandardOrder memory order = _order();
-        bytes memory signatures = _signatures(order);
-
-        vm.expectRevert(
-            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotSolver.selector, recipientId, destination)
-        );
-        hookless.finalise(order, signatures, _solveParams(NOW), destination);
-    }
-
-    /// @dev A lock tag cannot be added to the attested solver: it is always paid the token.
-    function test_finalise_revert_destination_with_lock_tag() external {
+        vm.assume(destination != recipientId && uint160(uint256(destination)) != 0);
         StandardOrder memory order = _order();
         bytes memory signatures = _signatures(order);
 
         vm.expectRevert(
             abi.encodeWithSelector(
-                HooklessInputSettlerCompact.DestinationNotSolver.selector,
-                recipientId,
-                _withLockTag(alwaysOkAllocatorLockTag, recipient)
+                HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, recipientId, destination
             )
         );
-        hookless.finalise(order, signatures, _solveParams(NOW), _withLockTag(alwaysOkAllocatorLockTag, recipient));
+        hookless.finalise(order, signatures, _solveParams(NOW), destination, hex"");
     }
 
-    /// @dev The overload with the standard settler's signature finalises like the one without a call.
-    function test_finalise_with_empty_call() external {
-        HooklessCompactOracle oracle = new HooklessCompactOracle();
+    /// @dev A lock tag cannot be added to the order owner.
+    function test_finalise_revert_destination_with_lock_tag() external {
         StandardOrder memory order = _order();
-        order.inputOracle = address(oracle);
-        bytes32 orderId = hookless.orderIdentifier(order);
-        MandateOutput memory output = order.outputs[0];
         bytes memory signatures = _signatures(order);
+        bytes32 tagged = _withLockTag(alwaysOkAllocatorLockTag, recipient);
 
-        vm.prank(caller);
-        vm.expectRevert(HooklessCompactOracle.NotProven.selector);
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
-
-        oracle.prove(
-            output.chainId,
-            output.oracle,
-            output.settler,
-            keccak256(RefEncodingLib.encodeFillDescriptionMemory(recipientId, orderId, NOW, output))
+        vm.expectRevert(
+            abi.encodeWithSelector(HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, recipientId, tagged)
         );
-        vm.expectEmit(address(hookless));
-        emit Finalised(orderId, recipientId, recipientId);
-        vm.prank(caller);
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
-
-        assertEq(token.balanceOf(recipient), AMOUNT);
+        hookless.finalise(order, signatures, _solveParams(NOW), tagged, hex"");
     }
 
     function test_finalise_revert_call(
@@ -326,28 +273,32 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = _signatures(order);
 
         vm.expectRevert(abi.encodeWithSelector(InputSettlerBase.FilledTooLate.selector, FILL_DEADLINE, filledAt));
-        hookless.finalise(order, signatures, _solveParams(filledAt), recipientId);
+        hookless.finalise(order, signatures, _solveParams(filledAt), recipientId, hex"");
 
         // A fill at the deadline is in time.
-        hookless.finalise(order, signatures, _solveParams(FILL_DEADLINE), recipientId);
+        hookless.finalise(order, signatures, _solveParams(FILL_DEADLINE), recipientId, hex"");
     }
 
     function test_finalise_revert_solve_params_length() external {
         StandardOrder memory order = _order();
         bytes memory signatures = _signatures(order);
 
-        vm.expectRevert(InputSettlerBase.InvalidTimestampLength.selector);
-        hookless.finalise(order, signatures, new InputSettlerBase.SolveParams[](0), recipientId);
+        // The order owner is read from the first solve parameter.
+        vm.expectRevert();
+        hookless.finalise(order, signatures, new InputSettlerBase.SolveParams[](0), recipientId, hex"");
 
+        InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](2);
+        solveParams[0] = _solveParams(NOW)[0];
+        solveParams[1] = solveParams[0];
         vm.expectRevert(InputSettlerBase.InvalidTimestampLength.selector);
-        hookless.finalise(order, signatures, new InputSettlerBase.SolveParams[](2), recipientId);
+        hookless.finalise(order, signatures, solveParams, recipientId, hex"");
     }
 
     function test_finalise_revert_twice() external {
         StandardOrder memory order = _order();
         _finalise(order, recipientId);
 
-        vm.expectRevert(HooklessInputSettlerCompact.AlreadyClaimed.selector);
+        vm.expectRevert(InputSettlerCompact.AlreadyClaimed.selector);
         _finalise(order, recipientId);
     }
 
@@ -368,7 +319,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = abi.encode(_sign(order, strangerKey, address(hookless)), hex"");
 
         vm.expectRevert(abi.encodeWithSignature("InvalidSignature()"));
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
     }
 
     /// @dev A compact signed for the standard settler cannot be claimed through the hookless settler.
@@ -377,7 +328,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signatures = abi.encode(_sign(order, solverPrivateKey, inputSettlerCompact), hex"");
 
         vm.expectRevert(abi.encodeWithSignature("InvalidSignature()"));
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
     }
 
     function test_finalise_revert_lock_underfunded() external {
@@ -398,9 +349,9 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory allocatorData = abi.encodePacked(r, s, v);
 
         vm.expectRevert("Invalid Sig");
-        hookless.finalise(order, abi.encode(sponsorSignature, hex""), _solveParams(NOW), recipientId);
+        hookless.finalise(order, abi.encode(sponsorSignature, hex""), _solveParams(NOW), recipientId, hex"");
 
-        hookless.finalise(order, abi.encode(sponsorSignature, allocatorData), _solveParams(NOW), recipientId);
+        hookless.finalise(order, abi.encode(sponsorSignature, allocatorData), _solveParams(NOW), recipientId, hex"");
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
@@ -412,65 +363,65 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
 
         vm.warp(EXPIRES);
         vm.expectRevert(abi.encodeWithSignature("Expired(uint256)", EXPIRES));
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
         assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), AMOUNT);
 
         vm.revertToState(beforeExpiry);
         vm.warp(EXPIRES - 1);
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
     // --- Order shape --- //
 
-    function _expectShapeRevert(
-        StandardOrder memory order,
-        bytes memory err
-    ) internal {
-        vm.expectRevert(err);
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId);
-
-        vm.expectRevert(err);
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId, hex"");
-    }
-
-    function test_revert_not_single_input() external {
+    /// @dev Any number of inputs and outputs, as in InputSettlerCompact. Every input is paid to the order owner.
+    function test_finalise_multiple_inputs_and_outputs() external {
         StandardOrder memory order = _order();
-        uint256[2] memory input = order.inputs[0];
+        MockERC20 other20 = new MockERC20("Other", "OTH", 18);
+        uint256 otherId20 = _deposit(solver, address(other20), alwaysOkAllocatorLockTag, AMOUNT / 2);
+        uint256[2][] memory inputs = new uint256[2][](2);
+        inputs[0] = order.inputs[0];
+        inputs[1] = [otherId20, AMOUNT / 2];
+        order.inputs = inputs;
+        MandateOutput[] memory outputs = new MandateOutput[](2);
+        outputs[0] = order.outputs[0];
+        // A copy: the second output differs from the first.
+        outputs[1] = abi.decode(abi.encode(order.outputs[0]), (MandateOutput));
+        outputs[1].amount += 1;
+        order.outputs = outputs;
+        assertNotEq(order.outputs[0].amount, order.outputs[1].amount);
 
-        order.inputs = new uint256[2][](0);
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleInput.selector, 0));
+        InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](2);
+        solveParams[0] = _solveParams(NOW)[0];
+        // Only the solver of the first output owns the order.
+        solveParams[1] = _solveParams(otherId, NOW)[0];
+        bytes memory signatures = _signatures(order);
+        vm.prank(caller);
+        hookless.finalise(order, signatures, solveParams, recipientId, hex"");
 
-        order.inputs = new uint256[2][](2);
-        order.inputs[0] = input;
-        order.inputs[1] = input;
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleInput.selector, 2));
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(other20.balanceOf(recipient), AMOUNT / 2);
+        assertEq(other20.balanceOf(other), 0);
     }
 
-    function test_revert_not_single_output() external {
-        StandardOrder memory order = _order();
-        MandateOutput memory output = order.outputs[0];
+    /// @dev A lock of the native token is withdrawn to the order owner as native value.
+    function test_finalise_native_lock() external {
+        vm.deal(solver, AMOUNT);
+        vm.prank(solver);
+        uint256 tokenId = theCompact.depositNative{ value: AMOUNT }(alwaysOkAllocatorLockTag, solver);
+        StandardOrder memory order = _order(tokenId, AMOUNT, _context());
 
-        order.outputs = new MandateOutput[](0);
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleOutput.selector, 0));
-
-        order.outputs = new MandateOutput[](2);
-        order.outputs[0] = output;
-        order.outputs[1] = output;
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NotSingleOutput.selector, 2));
+        _finalise(order, recipientId);
+        assertEq(recipient.balance, AMOUNT);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
     }
 
-    function test_revert_native_token(
-        bytes12 lockTag
-    ) external {
-        StandardOrder memory order = _order(uint256(bytes32(lockTag)), AMOUNT, _context());
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.NativeTokenNotSupported.selector));
-    }
-
-    function test_revert_user_is_settler() external {
+    function test_finalise_revert_user_is_settler() external {
         StandardOrder memory order = _order();
         order.user = address(hookless);
-        _expectShapeRevert(order, abi.encodeWithSelector(HooklessInputSettlerCompact.UserCannotBeSettler.selector));
+
+        vm.expectRevert(InputSettlerCompact.UserCannotBeSettler.selector);
+        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId, hex"");
     }
 
     // --- Authorisation of the claim --- //
@@ -485,12 +436,12 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         theCompact.register(_claimHash(order, inputSettlerCompact), BATCH_COMPACT_MANDATE_TYPEHASH);
         vm.prank(caller);
         vm.expectRevert(abi.encodeWithSignature("InvalidSignature()"));
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId);
+        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId, hex"");
 
         vm.prank(solver);
         theCompact.register(claimHash, BATCH_COMPACT_MANDATE_TYPEHASH);
         vm.prank(caller);
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId);
+        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId, hex"");
         assertEq(token.balanceOf(recipient), AMOUNT);
         assertFalse(theCompact.isRegistered(solver, claimHash, BATCH_COMPACT_MANDATE_TYPEHASH));
     }
@@ -506,11 +457,11 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         bytes memory signature = _sign(order, strangerKey, address(hookless));
         vm.prank(caller);
         vm.expectRevert(abi.encodeWithSignature("InvalidSignature()"));
-        hookless.finalise(order, abi.encode(signature, hex""), _solveParams(NOW), recipientId);
+        hookless.finalise(order, abi.encode(signature, hex""), _solveParams(NOW), recipientId, hex"");
 
         signature = _sign(order, solverPrivateKey, address(hookless));
         vm.prank(caller);
-        hookless.finalise(order, abi.encode(signature, hex""), _solveParams(NOW), recipientId);
+        hookless.finalise(order, abi.encode(signature, hex""), _solveParams(NOW), recipientId, hex"");
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
@@ -522,7 +473,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         theCompact.assignEmissary(alwaysOkAllocatorLockTag, emissary);
 
         vm.prank(caller);
-        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId);
+        hookless.finalise(order, abi.encode(hex"", hex""), _solveParams(NOW), recipientId, hex"");
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
@@ -573,7 +524,7 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         reentrant.setCall(
             address(hookless),
             abi.encodeCall(
-                IFinalise.finalise, (order, _signatures(order), _solveParams(nestedSolverId, NOW), nestedSolverId)
+                hookless.finalise, (order, _signatures(order), _solveParams(nestedSolverId, NOW), nestedSolverId, hex"")
             )
         );
 
@@ -581,32 +532,231 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
 
         assertTrue(reentrant.called());
         assertFalse(reentrant.success());
-        assertEq(bytes4(reentrant.returnData()), HooklessInputSettlerCompact.AlreadyClaimed.selector);
+        assertEq(bytes4(reentrant.returnData()), InputSettlerCompact.AlreadyClaimed.selector);
         assertEq(token.balanceOf(recipient), AMOUNT);
         assertEq(token.balanceOf(other), 0);
     }
 
+    // --- Purchase --- //
+
+    uint64 constant MAX_FEE = 10 ** 16;
+
+    /// @dev Sets the purchase fee through its delay, then returns to NOW.
+    function _setPurchaseFee(
+        uint64 fee
+    ) internal {
+        vm.prank(feeOwner);
+        hookless.setPurchaseFee(fee);
+        vm.warp(block.timestamp + 7 days);
+        hookless.applyPurchaseFee();
+        vm.warp(NOW);
+    }
+
+    function _fee(
+        uint256 amount,
+        uint64 fee
+    ) internal pure returns (uint256) {
+        return amount * fee / 10 ** 18;
+    }
+
+    /// @dev `purchaser` buys `order` from `solverId`, paying `amount` of `token`.
+    function _purchase(
+        StandardOrder memory order,
+        bytes32 solverId,
+        uint256 amount
+    ) internal {
+        token.mint(purchaser, amount);
+        vm.prank(purchaser);
+        token.approve(address(hookless), type(uint256).max);
+        vm.prank(purchaser);
+        hookless.purchaseOrder(order, solverId, purchaser, type(uint256).max);
+    }
+
+    /// @dev The purchaser pays the underlying token: the solver less the fee, the owner the fee. Anyone then finalises
+    /// the order to the purchaser.
+    function test_purchase(
+        uint64 fee,
+        uint128 amount
+    ) external {
+        vm.assume(amount != 0);
+        fee = uint64(bound(fee, 0, MAX_FEE));
+        _setPurchaseFee(fee);
+        StandardOrder memory order = _order(_deposit(amount), amount, _context());
+        bytes32 orderId = hookless.orderIdentifier(order);
+        token.mint(purchaser, amount);
+        vm.prank(purchaser);
+        token.approve(address(hookless), amount);
+
+        vm.expectEmit(address(hookless));
+        emit InputSettlerPurchase.OrderPurchased(orderId, recipientId, purchaser.toIdentifier());
+        vm.prank(purchaser);
+        hookless.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+        assertEq(token.balanceOf(recipient), uint256(amount) - _fee(amount, fee));
+        assertEq(token.balanceOf(feeOwner), _fee(amount, fee));
+        assertEq(token.balanceOf(purchaser), 0);
+
+        bytes memory signatures = _signatures(order);
+        vm.prank(caller);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HooklessInputSettlerCompact.DestinationNotOrderOwner.selector, purchaser.toIdentifier(), recipientId
+            )
+        );
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
+
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(NOW), purchaser.toIdentifier(), hex"");
+        assertEq(token.balanceOf(purchaser), amount);
+        assertEq(token.balanceOf(recipient), uint256(amount) - _fee(amount, fee));
+        assertEq(token.balanceOf(feeOwner), _fee(amount, fee));
+        assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), 0);
+    }
+
+    /// @dev Once the owner is renounced, purchases take no fee.
+    function test_purchase_without_owner_takes_no_fee() external {
+        _setPurchaseFee(MAX_FEE);
+        vm.prank(feeOwner);
+        hookless.renounceOwnership();
+        StandardOrder memory order = _order();
+        _purchase(order, recipientId, AMOUNT);
+        assertEq(token.balanceOf(recipient), AMOUNT);
+    }
+
+    /// @dev A purchase from another solver than the one credited for the fill does not change the order owner.
+    function test_purchase_from_another_solver_is_skipped() external {
+        StandardOrder memory order = _order();
+        _purchase(order, otherId, AMOUNT);
+        assertEq(token.balanceOf(other), AMOUNT);
+
+        _finalise(order, recipientId);
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(token.balanceOf(purchaser), 0);
+    }
+
+    function test_purchase_revert_already_purchased() external {
+        StandardOrder memory order = _order();
+        _purchase(order, recipientId, AMOUNT);
+
+        token.mint(purchaser, AMOUNT);
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerPurchase.AlreadyPurchased.selector);
+        hookless.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+        // Another encoding of the same solver is the same purchase.
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerPurchase.AlreadyPurchased.selector);
+        hookless.purchaseOrder(order, bytes32(uint256(1) << 160) | recipientId, purchaser, type(uint256).max);
+    }
+
+    function test_purchase_revert_invalid() external {
+        StandardOrder memory order = _order();
+        token.mint(purchaser, AMOUNT);
+
+        vm.startPrank(purchaser);
+        token.approve(address(hookless), AMOUNT);
+        vm.expectRevert(InputSettlerPurchase.InvalidPurchaser.selector);
+        hookless.purchaseOrder(order, recipientId, address(0), type(uint256).max);
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        hookless.purchaseOrder(order, bytes32(uint256(1) << 160), purchaser, type(uint256).max);
+        vm.expectRevert(InputSettlerPurchase.Expired.selector);
+        hookless.purchaseOrder(order, recipientId, purchaser, block.timestamp - 1);
+        vm.stopPrank();
+
+        // A native lock cannot be bought.
+        StandardOrder memory native = _order(uint256(bytes32(alwaysOkAllocatorLockTag)), AMOUNT, _context());
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerCompact.NativeTokenNotSupported.selector);
+        hookless.purchaseOrder(native, recipientId, purchaser, type(uint256).max);
+
+        vm.warp(EXPIRES);
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerBase.TimestampPassed.selector);
+        hookless.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+    }
+
+    function test_purchase_revert_finalised() external {
+        StandardOrder memory order = _order();
+        _finalise(order, recipientId);
+
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerCompact.AlreadyClaimed.selector);
+        hookless.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+    }
+
+    function test_signed_purchase_reverts() external {
+        StandardOrder memory order = _order();
+        OrderPurchase memory orderPurchase = OrderPurchase({
+            orderId: hookless.orderIdentifier(order), destination: recipient, callData: hex"", discount: 0, timeToBuy: 0
+        });
+
+        vm.prank(purchaser);
+        vm.expectRevert(HooklessInputSettlerCompact.SignedPurchaseNotSupported.selector);
+        InputSettlerCompact(address(hookless))
+            .purchaseOrder(orderPurchase, order, recipientId, purchaser.toIdentifier(), type(uint256).max, hex"");
+    }
+
+    // --- Purchase fee --- //
+
+    function test_purchase_fee_only_owner_with_delay_and_bound() external {
+        vm.prank(caller);
+        vm.expectRevert(Ownable.Unauthorized.selector);
+        hookless.setPurchaseFee(1);
+
+        vm.prank(feeOwner);
+        vm.expectRevert(PurchaseFee.PurchaseFeeTooHigh.selector);
+        hookless.setPurchaseFee(MAX_FEE + 1);
+
+        vm.prank(feeOwner);
+        hookless.setPurchaseFee(MAX_FEE);
+        vm.warp(block.timestamp + 7 days - 1);
+        vm.expectRevert(PurchaseFee.PurchaseFeeChangeNotReady.selector);
+        hookless.applyPurchaseFee();
+        assertEq(hookless.purchaseFee(), 0);
+
+        vm.warp(block.timestamp + 1);
+        vm.prank(caller);
+        hookless.applyPurchaseFee();
+        assertEq(hookless.purchaseFee(), MAX_FEE);
+    }
+
+    /// @dev Claiming the order from within the payment of its purchase fails the purchase.
+    /// forge-config: default.fuzz.runs = 32
+    function test_purchase_revert_claimed_during_payment(
+        bool beforeTransfer
+    ) external {
+        HooklessHookERC20 hookToken = new HooklessHookERC20();
+        StandardOrder memory order =
+            _order(_deposit(solver, address(hookToken), alwaysOkAllocatorLockTag, AMOUNT), AMOUNT, _context());
+        hookToken.mint(purchaser, AMOUNT);
+        vm.prank(purchaser);
+        hookToken.approve(address(hookless), AMOUNT);
+        hookToken.setHook(
+            address(hookless),
+            abi.encodeCall(
+                hookless.finalise, (order, _signatures(order), _solveParams(NOW), purchaser.toIdentifier(), hex"")
+            ),
+            beforeTransfer
+        );
+
+        // The purchase is recorded before the payment, so the nested finalise pays the purchaser.
+        vm.prank(purchaser);
+        vm.expectRevert(InputSettlerCompact.AlreadyClaimed.selector);
+        hookless.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
+        assertEq(
+            uint8(hookless.orderStatus(hookless.orderIdentifier(order))), uint8(InputSettlerCompact.OrderStatus.None)
+        );
+        assertEq(hookToken.balanceOf(purchaser), AMOUNT);
+        assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), AMOUNT);
+    }
+
     // --- Gas --- //
 
-    /// @dev Anyone finalises: the token is withdrawn to the attested solver and the fallback is checked for.
     /// forge-config: default.isolate = true
     function test_finalise_gas() external {
         StandardOrder memory order = _order();
         bytes memory signatures = _signatures(order);
 
         vm.prank(caller);
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
+        hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
         vm.snapshotGasLastCall("inputSettler", "hooklessCompactFinalise");
-    }
-
-    /// @dev The solver finalises: the fallback is the solver's to accept, so it is not checked for.
-    /// forge-config: default.isolate = true
-    function test_finalise_by_solver_gas() external {
-        StandardOrder memory order = _order();
-        bytes memory signatures = _signatures(order);
-
-        vm.prank(recipient);
-        hookless.finalise(order, signatures, _solveParams(NOW), recipientId);
-        vm.snapshotGasLastCall("inputSettler", "hooklessCompactFinaliseBySolver");
     }
 }

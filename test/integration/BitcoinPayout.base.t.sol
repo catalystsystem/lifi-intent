@@ -713,7 +713,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
 
     /// @dev An output that is exclusive to an identifier with any of its leftmost 12 bytes set is proven by the oracle
     /// for that identifier. As in InputSettlerEscrow, the settler pays the address in its rightmost 20 bytes.
-    function test_output_exclusive_to_a_dirty_identifier_pays_its_rightmost_20_bytes() external {
+    function test_output_exclusive_to_a_dirty_identifier_pays_its_rightmost_20_bytes() external virtual {
         Payment memory payment = _paymentA();
         bytes32 dirtyId = bytes32(uint256(1) << 160 | uint160(user));
         StandardOrder memory order = _order(_output(payment, _context(dirtyId)), 0);

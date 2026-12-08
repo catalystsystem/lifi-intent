@@ -31,6 +31,5 @@
   "tronEscrowFinaliseSelfWithFee": "111107",
   "validate2Fills": "9617",
   "validate2FillsMultipleSolvers": "9617",
-  "hooklessCompactFinalise": "151002",
-  "hooklessCompactFinaliseBySolver": "147199"
+  "hooklessCompactFinalise": "154512"
 }
