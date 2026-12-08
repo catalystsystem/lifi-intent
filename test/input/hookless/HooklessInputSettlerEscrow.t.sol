@@ -32,8 +32,6 @@ interface IFinalise {
 
 /// @dev Exposes the Permit2 address the settler collects through.
 contract HooklessInputSettlerEscrowExposed is HooklessInputSettlerEscrow {
-    constructor() HooklessInputSettlerEscrow(0) { }
-
     function exposedPermit2() external pure returns (address) {
         return address(_PERMIT2());
     }
@@ -47,7 +45,7 @@ contract HooklessInputSettlerEscrowExposed is HooklessInputSettlerEscrow {
 contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
     using LibAddress for address;
 
-    uint32 constant MIN_PROOF_WINDOW = 6 hours;
+    uint32 constant PROOF_WINDOW = 6 hours;
     uint256 constant AMOUNT = 1e18;
 
     bytes32 constant BITCOIN_ORACLE = bytes32(uint256(uint160(0x00000000000000000000000000000000000B17C0)));
@@ -65,11 +63,11 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
 
     function setUp() public override {
         super.setUp();
-        settler = new HooklessInputSettlerEscrow(MIN_PROOF_WINDOW);
+        settler = new HooklessInputSettlerEscrow();
         recipientId = recipient.toIdentifier();
 
         fillDeadline = uint32(vm.getBlockTimestamp()) + 1 hours;
-        expires = fillDeadline + MIN_PROOF_WINDOW;
+        expires = fillDeadline + PROOF_WINDOW;
 
         vm.prank(solver);
         token.approve(permit2, type(uint256).max);
@@ -234,7 +232,6 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
     // --- Deployment --- //
 
     function test_constructor() external {
-        assertEq(settler.MIN_PROOF_WINDOW(), MIN_PROOF_WINDOW);
         assertEq(
             settler.DOMAIN_SEPARATOR(),
             keccak256(
@@ -773,21 +770,6 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         _assertOpenReverts(order, hex"");
     }
 
-    function test_open_proof_window() external {
-        StandardOrder memory order = _order(AMOUNT);
-        order.expires = fillDeadline + MIN_PROOF_WINDOW - 1;
-        _assertOpenReverts(
-            order,
-            abi.encodeWithSelector(
-                HooklessInputSettlerEscrow.ProofWindowTooShort.selector, MIN_PROOF_WINDOW, MIN_PROOF_WINDOW - 1
-            )
-        );
-
-        order.expires = fillDeadline + MIN_PROOF_WINDOW;
-        _open(order);
-        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
-    }
-
     function test_open_revert_fill_deadline_after_expiry() external {
         StandardOrder memory order = _order(AMOUNT);
         order.expires = fillDeadline - 1;
@@ -819,32 +801,19 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
 
     // --- Open: balance check --- //
 
-    function test_open_revert_fee_on_transfer() external {
+    /// @dev As in InputSettlerEscrow, only ERC-3009 collection checks the escrow's balance.
+    function test_open_for_3009_revert_fee_on_transfer() external {
         HooklessFeeOnTransferERC20 feeToken = new HooklessFeeOnTransferERC20();
         StandardOrder memory order = _order(address(feeToken), AMOUNT, alwaysYesOracle);
         _fund(feeToken, solver, AMOUNT);
-        vm.prank(solver);
-        feeToken.approve(permit2, type(uint256).max);
-        bytes memory balanceDelta = abi.encodeWithSelector(
-            HooklessInputSettlerEscrow.InvalidBalanceDelta.selector, AMOUNT, AMOUNT - AMOUNT / 100
+
+        bytes memory signature = _3009Signature(address(settler), order);
+        vm.prank(anyone);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HooklessInputSettlerEscrow.InvalidBalanceDelta.selector, AMOUNT, AMOUNT - AMOUNT / 100
+            )
         );
-
-        vm.prank(solver);
-        vm.expectRevert(balanceDelta);
-        settler.open(order);
-
-        vm.prank(solver);
-        vm.expectRevert(balanceDelta);
-        settler.openFor(order, solver, hex"");
-
-        bytes memory signature = _permit2Signature(address(settler), order);
-        vm.prank(anyone);
-        vm.expectRevert(balanceDelta);
-        settler.openFor(order, solver, signature);
-
-        signature = _3009Signature(address(settler), order);
-        vm.prank(anyone);
-        vm.expectRevert(balanceDelta);
         settler.openFor(order, solver, signature);
 
         assertEq(feeToken.balanceOf(solver), AMOUNT);
@@ -1318,29 +1287,6 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
         assertEq(hookToken.balanceOf(address(settler)), 2 * AMOUNT);
         assertEq(hookToken.balanceOf(recipient), 0);
-    }
-
-    /// @dev A collection nested in another would be counted for both orders. A token that calls out from a transfer
-    /// that moves less than it was asked to could otherwise open two orders with the input of one.
-    /// forge-config: default.fuzz.runs = 32
-    function test_reentrancy_nested_collection_does_not_cover_a_short_one(
-        bool beforeTransfer
-    ) external {
-        (HooklessHookERC20 hookToken, StandardOrder memory order) = _hookOrder();
-        _fund(hookToken, solver, AMOUNT);
-        StandardOrder memory nested = _order(address(hookToken), AMOUNT / 4, alwaysYesOracle);
-        nested.nonce = 2;
-        _fund(hookToken, address(hookToken), AMOUNT / 4);
-        hookToken.setHook(address(settler), abi.encodeCall(settler.open, (nested)), beforeTransfer);
-        hookToken.setHookShortfall(AMOUNT / 4);
-
-        vm.prank(solver);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                HooklessInputSettlerEscrow.InvalidBalanceDelta.selector, 2 * AMOUNT, 2 * AMOUNT - AMOUNT / 4
-            )
-        );
-        settler.open(order);
     }
 
     /// forge-config: default.fuzz.runs = 32

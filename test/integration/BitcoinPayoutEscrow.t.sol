@@ -22,7 +22,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         super.setUp();
         _deployBitcoin();
 
-        escrow = new HooklessInputSettlerEscrow(PROOF_WINDOW);
+        escrow = new HooklessInputSettlerEscrow();
         // The spender of the Permit2 signatures made by the test base.
         inputSettlerEscrow = address(escrow);
 

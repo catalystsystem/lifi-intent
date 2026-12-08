@@ -210,7 +210,7 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
     /// @dev Index of the order whose fill deadline is before the timestamp of the block of the payment.
     uint256 constant LATE_ORDER = 7;
     /// @dev Shorter than in the scenarios, so that a run reaches the expiry of its orders.
-    uint32 constant MIN_PROOF_WINDOW = 30 minutes;
+    uint32 constant EXPIRY_DELAY = 30 minutes;
 
     HooklessInputSettlerEscrow escrow;
     MockERC20 token;
@@ -223,7 +223,7 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
     function setUp() public {
         _deployBitcoin();
         token = new MockERC20("Mock ERC20", "MOCK", 18);
-        escrow = new HooklessInputSettlerEscrow(MIN_PROOF_WINDOW);
+        escrow = new HooklessInputSettlerEscrow();
 
         Payment memory payment = _paymentA();
         handler = new BitcoinPayoutEscrowHandler(escrow, bitcoinOracle, token, solver, payment, OPEN_TIME);
@@ -248,7 +248,7 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
                     user: solver,
                     nonce: i,
                     originChainId: block.chainid,
-                    expires: uint32(fillDeadline + MIN_PROOF_WINDOW + i * 10 minutes),
+                    expires: uint32(fillDeadline + EXPIRY_DELAY + i * 10 minutes),
                     fillDeadline: fillDeadline,
                     inputOracle: address(bitcoinOracle),
                     inputs: inputs,

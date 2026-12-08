@@ -17,13 +17,11 @@ contract HooklessFeeOnTransferERC20 is MockERC20 {
     }
 }
 
-/// @dev Makes one call in the middle of its next transfer, as a token with transfer hooks lets its holders do. That
-/// transfer can be made to move less than it was asked to.
+/// @dev Makes one call in the middle of its next transfer, as a token with transfer hooks lets its holders do.
 contract HooklessHookERC20 is MockERC20 {
     address internal _hookTarget;
     bytes internal _hookData;
     bool internal _hookBeforeTransfer;
-    uint256 internal _hookShortfall;
 
     bool public hookCalled;
     bool public hookSuccess;
@@ -42,12 +40,6 @@ contract HooklessHookERC20 is MockERC20 {
         hookCalled = false;
     }
 
-    function setHookShortfall(
-        uint256 shortfall
-    ) external {
-        _hookShortfall = shortfall;
-    }
-
     function _update(
         address from,
         address to,
@@ -55,10 +47,6 @@ contract HooklessHookERC20 is MockERC20 {
     ) internal override {
         bool hooked = _hookTarget != address(0) && from != address(0) && to != address(0);
         bool beforeTransfer = _hookBeforeTransfer;
-        if (hooked) {
-            value -= _hookShortfall;
-            delete _hookShortfall;
-        }
         if (hooked && beforeTransfer) _hook();
         super._update(from, to, value);
         if (hooked && !beforeTransfer) _hook();

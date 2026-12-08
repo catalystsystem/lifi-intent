@@ -12,6 +12,7 @@ import { IERC3009 } from "../../interfaces/IERC3009.sol";
 import { IHooklessInputSettlerEscrow } from "../../interfaces/IHooklessInputSettlerEscrow.sol";
 
 import { BytesLib } from "../../libs/BytesLib.sol";
+import { IsContractLib } from "../../libs/IsContractLib.sol";
 import { LibAddress } from "../../libs/LibAddress.sol";
 
 import { StandardOrder, StandardOrderType } from "../types/StandardOrderType.sol";
@@ -37,8 +38,6 @@ import { Permit2WitnessType } from "../escrow/Permit2WitnessType.sol";
  * InputSettlerEscrow, the address in its rightmost 20 bytes is paid and has to be non-zero.
  * - No `finaliseWithSignature`, `purchaseOrder`, `refundOnNonFill` or callback. `finalise` with a `call` argument
  * reverts unless `call` is empty.
- * - Every ERC-20 collection, not only ERC-3009, has to raise the escrow's balance by exactly the input amount.
- * - `expires - fillDeadline` has to be at least MIN_PROOF_WINDOW, set at construction.
  * - `open`, `openFor`, `finalise` and `refund` share a transient reentrancy guard.
  * - EIP-712 domain "OIFHooklessEscrow" and interface IHooklessInputSettlerEscrow.
  * Everything else is as in InputSettlerEscrow: the order identifier, any number of inputs and outputs, native inputs
@@ -55,11 +54,10 @@ import { Permit2WitnessType } from "../escrow/Permit2WitnessType.sol";
  * - A solver whose rightmost 20 bytes are 0, or that refuses an input, cannot be finalised to. Unless the oracle
  * attests another fill, the order can then only be refunded after expiry, although its outputs were filled. An
  * `order.user` that refuses an input blocks the refund. Inputs paid or refunded to the settler itself are lost.
- * - After `order.expires`, `refund` and `finalise` race and the first wins. MIN_PROOF_WINDOW is the least time an order
- * leaves between its fill deadline and that race.
- * - Tokens that rebase, or that charge the sender on top of the amount, must not be escrowed: the escrow holds one
- * balance per token and other orders would pay the difference. The reentrancy guard keeps the balance comparison
- * sound: a nested collection would be counted for both orders.
+ * - After `order.expires`, `refund` and `finalise` race and the first wins.
+ * - Tokens that take a fee on transfer, rebase, or charge the sender on top of the amount must not be escrowed: the
+ * escrow holds one balance per token and other orders would pay the difference. The reentrancy guard keeps the ERC-3009
+ * balance comparison sound: a nested collection would be counted for both orders.
  */
 contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransient, IHooklessInputSettlerEscrow {
     using StandardOrderType for StandardOrder;
@@ -69,15 +67,13 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
     error CallNotSupported();
     /// @dev `destination` is not the solver attested for the fill. The input can only be paid to that solver.
     error DestinationNotSolver(bytes32 solver, bytes32 destination);
-    /// @dev A collection did not increase the escrow's balance by exactly the input amount.
+    /// @dev An ERC-3009 collection did not increase the escrow's balance by exactly the input amount.
     error InvalidBalanceDelta(uint256 expectedBalance, uint256 actualBalance);
     /// @dev msg.value is not exactly the sum of the order's native inputs.
     error InvalidNativeValue(uint256 expected, uint256 actual);
     error InvalidOrderStatus();
     /// @dev A native input cannot be collected through a signature.
     error NativeTokenNotSupported();
-    /// @dev `expires - fillDeadline` is less than MIN_PROOF_WINDOW.
-    error ProofWindowTooShort(uint32 minProofWindow, uint32 proofWindow);
     error SignatureAndInputsNotEqual();
     error SignatureNotSupported(bytes1);
 
@@ -89,16 +85,9 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
     bytes1 internal constant SIGNATURE_TYPE_3009 = 0x01;
     bytes1 internal constant SIGNATURE_TYPE_SELF = 0xff;
 
-    /// @notice Least time an order has to leave between its fill deadline and its expiry.
-    uint32 public immutable MIN_PROOF_WINDOW;
-
     mapping(bytes32 orderId => OrderStatus) public orderStatus;
 
-    constructor(
-        uint32 minProofWindow
-    ) EIP712("OIFHooklessEscrow", "1") {
-        MIN_PROOF_WINDOW = minProofWindow;
-    }
+    constructor() EIP712("OIFHooklessEscrow", "1") { }
 
     /**
      * @notice Returns the Permit2 contract used to collect escrowed inputs.
@@ -181,8 +170,6 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
         _validateTimestampHasNotPassed(order.fillDeadline);
         _validateTimestampHasNotPassed(order.expires);
         _validateFillDeadlineBeforeExpiry(order.fillDeadline, order.expires);
-        uint32 proofWindow = order.expires - order.fillDeadline;
-        if (proofWindow < MIN_PROOF_WINDOW) revert ProofWindowTooShort(MIN_PROOF_WINDOW, proofWindow);
         _validateUser(order.user);
 
         orderId = order.orderIdentifier();
@@ -207,22 +194,14 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
             // Dirty bits are part of the order identifier. Rejecting them ensures an order has exactly 1 identifier.
             address token = input[0].validatedCleanAddress();
             uint256 amount = input[1];
-            if (token == address(0)) {
-                nativeAmount += amount;
-            } else {
-                // Reading the balance also ensures the token has code.
-                uint256 balanceBefore = IERC20(token).balanceOf(address(this));
-                SafeERC20.safeTransferFrom(IERC20(token), msg.sender, address(this), amount);
-                _validateBalanceIncrease(token, balanceBefore, amount);
-            }
+            if (token == address(0)) nativeAmount += amount;
+            else SafeERC20.safeTransferFrom(IERC20(token), msg.sender, address(this), amount);
         }
         if (msg.value != nativeAmount) revert InvalidNativeValue(nativeAmount, msg.value);
     }
 
     /**
      * @notice Collects the inputs through Permit2, using the batch permit and witness of the standard escrow settler.
-     * @dev The balance of each input's token is compared once all inputs are collected, against the sum of the
-     * inputs of that token.
      * @param signer Provider of the Permit2 funds and signer of the order.
      * @param signature Permit2 signature with Permit2Witness representing `order` signed by `signer`.
      */
@@ -236,19 +215,17 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
         ISignatureTransfer.TokenPermissions[] memory permitted = new ISignatureTransfer.TokenPermissions[](numInputs);
         ISignatureTransfer.SignatureTransferDetails[] memory transferDetails =
             new ISignatureTransfer.SignatureTransferDetails[](numInputs);
-        uint256[] memory balancesBefore = new uint256[](numInputs);
         for (uint256 i; i < numInputs; ++i) {
             // Dirty bits are part of the order identifier but not of what a sponsor signs for Permit2. Rejecting them
             // ensures a signed order has exactly 1 order identifier.
             address token = inputs[i][0].validatedCleanAddress();
             // Native value cannot be pulled by a Permit2 signature.
             if (token == address(0)) revert NativeTokenNotSupported();
+            IsContractLib.validateContainsCode(token);
             uint256 amount = inputs[i][1];
             permitted[i] = ISignatureTransfer.TokenPermissions({ token: token, amount: amount });
             transferDetails[i] =
                 ISignatureTransfer.SignatureTransferDetails({ to: address(this), requestedAmount: amount });
-            // Reading the balance also ensures the token has code.
-            balancesBefore[i] = IERC20(token).balanceOf(address(this));
         }
 
         _PERMIT2()
@@ -262,15 +239,6 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
                 Permit2WitnessType.PERMIT2_PERMIT2_TYPESTRING,
                 signature
             );
-
-        for (uint256 i; i < numInputs; ++i) {
-            address token = permitted[i].token;
-            uint256 amount;
-            for (uint256 j; j < numInputs; ++j) {
-                if (permitted[j].token == token) amount += permitted[j].amount;
-            }
-            _validateBalanceIncrease(token, balancesBefore[i], amount);
-        }
     }
 
     /**
@@ -291,7 +259,7 @@ contract HooklessInputSettlerEscrow is InputSettlerBase, ReentrancyGuardTransien
             address token = input[0].validatedCleanAddress();
             // Native value cannot be pulled by an ERC-3009 authorization.
             if (token == address(0)) revert NativeTokenNotSupported();
-            // Reading the balance also ensures the token has code.
+            IsContractLib.validateContainsCode(token);
             uint256 balanceBefore = IERC20(token).balanceOf(address(this));
             (bool success,) = token.call(
                 abi.encodeCall(

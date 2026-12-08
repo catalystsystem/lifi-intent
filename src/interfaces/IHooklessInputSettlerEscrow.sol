@@ -13,9 +13,6 @@ interface IHooklessInputSettlerEscrow {
         Refunded
     }
 
-    /// @notice Least time an order has to leave between its fill deadline and its expiry.
-    function MIN_PROOF_WINDOW() external view returns (uint32);
-
     function open(
         StandardOrder calldata order
     ) external payable;
