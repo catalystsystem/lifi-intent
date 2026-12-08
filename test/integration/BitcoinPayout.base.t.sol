@@ -411,7 +411,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         // The fill is attested for the user at the time of the block, and for nothing else: not for another solver,
         // not for whoever finalises and not at another time.
         vm.expectRevert(BaseInputOracle.NotProven.selector);
-        _finalise(order, _id(otherUser), payment.blockTime, _id(user));
+        _finalise(order, _id(otherUser), payment.blockTime, _id(otherUser));
         _assertNotFinalisable(order, otherUser, payment.blockTime);
         _assertNotFinalisable(order, relayer, payment.blockTime);
         _assertNotFinalisable(order, _solver(), payment.blockTime);

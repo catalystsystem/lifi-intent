@@ -4,13 +4,13 @@ pragma solidity ^0.8.26;
 import { CommonBase } from "forge-std/Base.sol";
 
 import { InputSettlerBase } from "../../src/input/InputSettlerBase.sol";
+import { InputSettlerEscrow } from "../../src/input/escrow/InputSettlerEscrow.sol";
 import { HooklessInputSettlerEscrow } from "../../src/input/hookless/HooklessInputSettlerEscrow.sol";
 import { MandateOutput } from "../../src/input/types/MandateOutputType.sol";
 import { StandardOrder } from "../../src/input/types/StandardOrderType.sol";
 import { BitcoinOracle } from "../../src/integrations/oracles/bitcoin/BitcoinOracle.sol";
 import { BtcPrism } from "../../src/integrations/oracles/bitcoin/external/BtcPrism.sol";
 import { BtcTxProof } from "../../src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
-import { IHooklessInputSettlerEscrow } from "../../src/interfaces/IHooklessInputSettlerEscrow.sol";
 
 import { MockERC20 } from "../mocks/MockERC20.sol";
 import { BLOCK_HEADER, BLOCK_HEIGHT, BLOCK_TIME } from "../oracle/bitcoin/blocksinfo.t.sol";
@@ -145,7 +145,7 @@ contract BitcoinPayoutEscrowHandler is CommonBase {
         InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](1);
         solveParams[0] = InputSettlerBase.SolveParams({ timestamp: uint32(BLOCK_TIME), solver: solverId });
         vm.prank(_actor(callerSeed));
-        try ESCROW.finalise(order, solveParams, solverId) {
+        try ESCROW.finalise(order, solveParams, solverId, hex"") {
             _count("finalise");
         } catch { }
     }
@@ -167,7 +167,7 @@ contract BitcoinPayoutEscrowHandler is CommonBase {
         InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](1);
         solveParams[0] = InputSettlerBase.SolveParams({ timestamp: uint32(BLOCK_TIME), solver: solverId });
         vm.prank(_actor(callerSeed));
-        try ESCROW.finalise(order, solveParams, solverId) {
+        try ESCROW.finalise(order, solveParams, solverId, hex"") {
             _count("finalise");
         } catch { }
     }
@@ -296,13 +296,13 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
         for (uint256 i; i < NUM_ORDERS; ++i) {
             StandardOrder memory order = handler.getOrder(i);
             bytes32 orderId = escrow.orderIdentifier(order);
-            IHooklessInputSettlerEscrow.OrderStatus status = escrow.orderStatus(orderId);
-            if (status == IHooklessInputSettlerEscrow.OrderStatus.Deposited) escrowed += _amount(i);
-            if (status == IHooklessInputSettlerEscrow.OrderStatus.Refunded) {
+            InputSettlerEscrow.OrderStatus status = escrow.orderStatus(orderId);
+            if (status == InputSettlerEscrow.OrderStatus.Deposited) escrowed += _amount(i);
+            if (status == InputSettlerEscrow.OrderStatus.Refunded) {
                 assertGt(handler.time(), order.expires, "refunded before expiry");
                 refunded += _amount(i);
             }
-            if (status == IHooklessInputSettlerEscrow.OrderStatus.Claimed) {
+            if (status == InputSettlerEscrow.OrderStatus.Claimed) {
                 assertTrue(i != OPEN_OUTPUT_ORDER && i != LATE_ORDER, "not finalisable");
                 assertTrue(_isAttested(orderId, order.outputs[0], _exclusiveFor(i), PAYMENT_TIME), "unproven");
                 paid[i % NUM_USERS] += _amount(i);

@@ -2,10 +2,10 @@
 pragma solidity ^0.8.26;
 
 import { InputSettlerBase } from "../../src/input/InputSettlerBase.sol";
+import { InputSettlerEscrow } from "../../src/input/escrow/InputSettlerEscrow.sol";
 import { HooklessInputSettlerEscrow } from "../../src/input/hookless/HooklessInputSettlerEscrow.sol";
 import { MandateOutput } from "../../src/input/types/MandateOutputType.sol";
 import { StandardOrder } from "../../src/input/types/StandardOrderType.sol";
-import { IHooklessInputSettlerEscrow } from "../../src/interfaces/IHooklessInputSettlerEscrow.sol";
 
 import { InputSettlerEscrowTestBase } from "../input/escrow/InputSettlerEscrow.base.t.sol";
 import { MockERC20 } from "../mocks/MockERC20.sol";
@@ -57,7 +57,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         bytes memory signature = abi.encodePacked(bytes1(0x00), getPermit2Signature(solverPrivateKey, order));
         vm.prank(relayer);
         escrow.openFor(order, solver, signature);
-        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Deposited);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
     }
 
     function _locked() internal view override returns (uint256) {
@@ -73,7 +73,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](1);
         solveParams[0] = InputSettlerBase.SolveParams({ timestamp: timestamp, solver: solverId });
         vm.prank(relayer);
-        escrow.finalise(order, solveParams, destination);
+        escrow.finalise(order, solveParams, destination, hex"");
     }
 
     function _reclaim(
@@ -86,23 +86,24 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         vm.warp(uint256(order.expires) + 1);
         vm.prank(relayer);
         escrow.refund(order);
-        _assertStatus(order, IHooklessInputSettlerEscrow.OrderStatus.Refunded);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Refunded);
     }
 
     function _notSolverError(
         bytes32 solverId,
         bytes32 destination
     ) internal pure override returns (bytes memory) {
-        return abi.encodeWithSelector(HooklessInputSettlerEscrow.DestinationNotSolver.selector, solverId, destination);
+        return
+            abi.encodeWithSelector(HooklessInputSettlerEscrow.DestinationNotOrderOwner.selector, solverId, destination);
     }
 
     function _finalisedError() internal pure override returns (bytes memory) {
-        return abi.encodeWithSelector(HooklessInputSettlerEscrow.InvalidOrderStatus.selector);
+        return abi.encodeWithSelector(InputSettlerEscrow.InvalidOrderStatus.selector);
     }
 
     function _assertStatus(
         StandardOrder memory order,
-        IHooklessInputSettlerEscrow.OrderStatus status
+        InputSettlerEscrow.OrderStatus status
     ) internal view {
         assertEq(uint8(escrow.orderStatus(escrow.orderIdentifier(order))), uint8(status), "status");
     }
@@ -134,7 +135,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         for (uint256 i; i < orders.length; ++i) {
             _prove(_orderId(orders[i]), output, payment);
             _finalise(orders[i], _id(user), payment.blockTime, _id(user));
-            _assertStatus(orders[i], IHooklessInputSettlerEscrow.OrderStatus.Claimed);
+            _assertStatus(orders[i], InputSettlerEscrow.OrderStatus.Claimed);
         }
         assertEq(token.balanceOf(user), 3 * AMOUNT);
         assertEq(_locked(), 0);
@@ -156,7 +157,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
 
         _finalise(order, _id(user), payment.blockTime, _id(user));
         assertEq(token.balanceOf(user), AMOUNT);
-        vm.expectRevert(HooklessInputSettlerEscrow.InvalidOrderStatus.selector);
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
         escrow.refund(order);
 
         // The user has paid on Bitcoin, the payment is proven and the solver takes its input back.
@@ -164,7 +165,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         vm.prank(relayer);
         escrow.refund(order);
         assertEq(token.balanceOf(solver), AMOUNT);
-        vm.expectRevert(HooklessInputSettlerEscrow.InvalidOrderStatus.selector);
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
         _finalise(order, _id(user), payment.blockTime, _id(user));
         assertEq(token.balanceOf(user), 0);
     }
