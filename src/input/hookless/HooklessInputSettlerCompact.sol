@@ -31,7 +31,9 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  * @dev
  * - As anyone can finalise an order, its inputs may be paid out unexpectedly, at any time and by anyone.
  * - The Compact pays the order owner as the claimant `destination`: an owner without a lock tag is paid the
- * underlying tokens. If that withdrawal fails, The Compact transfers the resource lock to the owner instead.
+ * underlying tokens. If that withdrawal fails, The Compact transfers the resource lock instead. Only the owner can
+ * finalise an order that way, for anyone else the finalisation reverts: a caller cannot starve the withdrawal of gas
+ * to leave the owner with the resource lock. An owner that cannot receive a token has to finalise the order itself.
  * - Fee-on-transfer tokens are explicitly not supported.
  * - A purchase pays the solver the purchaser names before anything is proven. The purchaser carries the risk: if the
  * fill is credited to another solver, or the order is never filled or proven, or it expires first, the purchaser is
@@ -49,6 +51,8 @@ contract HooklessInputSettlerCompact is InputSettlerCompact, PurchaseFee {
     error DestinationNotOrderOwner(bytes32 orderOwner, bytes32 destination);
     /// @dev Orders are purchased without a signature, through the other `purchaseOrder`.
     error SignedPurchaseNotSupported();
+    /// @dev A token could not be withdrawn to the order owner. Only the owner can accept the resource lock instead.
+    error WithdrawalFailed();
 
     constructor(
         address compact,
@@ -89,6 +93,48 @@ contract HooklessInputSettlerCompact is InputSettlerCompact, PurchaseFee {
         _validateFills(order.fillDeadline, order.inputOracle, order.outputs, orderId, solveParams);
 
         _finalise(order, signatures, orderId, solveParams[0].solver, destination);
+    }
+
+    /**
+     * @notice Claims the order to `destination` as InputSettlerCompact does. If The Compact pays any input as the
+     * resource lock where a withdrawal was asked for, reverts unless the caller is the order owner.
+     * @dev A withdrawal leaves the owner's balance of a lock unchanged, or lowers it by the claimed amount for an owner
+     * that is the sponsor. The fallback transfers the lock to the owner and leaves it higher than that.
+     */
+    function _finalise(
+        StandardOrder calldata order,
+        bytes calldata signatures,
+        bytes32 orderId,
+        bytes32 solver,
+        bytes32 destination
+    ) internal virtual override {
+        address payee = destination.fromIdentifier();
+        // A destination with a lock tag asks for the resource lock, not for a withdrawal.
+        if (msg.sender == payee || uint256(destination) >> 160 != 0) {
+            return super._finalise(order, signatures, orderId, solver, destination);
+        }
+
+        uint256[2][] calldata inputs = order.inputs;
+        uint256 numInputs = inputs.length;
+        uint256[] memory balances = new uint256[](numInputs);
+        for (uint256 i; i < numInputs; ++i) {
+            balances[i] = COMPACT.balanceOf(payee, inputs[i][0]);
+        }
+
+        super._finalise(order, signatures, orderId, solver, destination);
+
+        bool payeeIsSponsor = payee == order.user;
+        for (uint256 i; i < numInputs; ++i) {
+            uint256 tokenId = inputs[i][0];
+            uint256 balance = COMPACT.balanceOf(payee, tokenId);
+            if (payeeIsSponsor) {
+                // Inputs may repeat a lock: each one withdrawn lowers the sponsor's balance of it.
+                for (uint256 j; j < numInputs; ++j) {
+                    if (inputs[j][0] == tokenId) balance += inputs[j][1];
+                }
+            }
+            if (balance > balances[i]) revert WithdrawalFailed();
+        }
     }
 
     // --- Purchase Order --- //

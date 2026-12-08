@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import { InputSettlerCompact } from "../../../src/input/compact/InputSettlerCompact.sol";
+import { HooklessInputSettlerCompact } from "../../../src/input/hookless/HooklessInputSettlerCompact.sol";
 import { StandardOrder } from "../../../src/input/types/StandardOrderType.sol";
 
 import { HooklessCompactERC20 } from "../../mocks/HooklessCompactERC20.sol";
@@ -9,7 +10,7 @@ import { HooklessInputSettlerCompactTestBase } from "./HooklessInputSettlerCompa
 
 /**
  * @notice The order owner is paid the underlying token. If the token cannot be withdrawn The Compact transfers the
- * resource lock instead, as for InputSettlerCompact. As anyone can finalise, anyone can cause that fallback.
+ * resource lock instead, which only the order owner can accept.
  * @dev The Compact attempts the ERC-20 transfer with half of the remaining gas. If the transfer fails it does not
  * revert: it transfers the resource lock (ERC-6909) to the claimant, as long as the gas that is left exceeds its
  * benchmarked stipend. The transfer fails for a claimant the token refuses, and for a caller that supplies a gas limit
@@ -52,14 +53,22 @@ contract HooklessInputSettlerCompactWithdrawalTest is HooklessInputSettlerCompac
 
     // --- Order owner --- //
 
-    /// @dev An order owner the token refuses is paid the resource lock, under the allocator and reset period the
-    /// sponsor chose, whoever finalises. It leaves the lock through the allocator or a forced withdrawal.
+    /// @dev Nobody but the order owner can finalise an order whose token it cannot be paid. It receives the
+    /// resource lock, under the allocator and reset period the sponsor chose, and leaves it through the allocator or
+    /// a forced withdrawal.
     function test_recipient_cannot_receive_token() external {
         StandardOrder memory order = _payTokenOrder();
         uint256 tokenId = order.inputs[0][0];
         payToken.setBlocked(recipient, true);
 
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
         _finalise(order, recipientId);
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finaliseAs(solver, order, recipientId);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.None);
+        assertEq(theCompact.balanceOf(solver, tokenId), AMOUNT);
+
+        _finaliseAs(recipient, order, recipientId);
 
         assertEq(payToken.balanceOf(recipient), 0);
         assertEq(payToken.balanceOf(address(theCompact)), AMOUNT);
@@ -79,36 +88,70 @@ contract HooklessInputSettlerCompactWithdrawalTest is HooklessInputSettlerCompac
         assertEq(theCompact.balanceOf(recipient, tokenId), 0);
     }
 
-    /// @dev A caller can starve the withdrawal of gas, so that the order owner is paid the resource lock. It takes a
-    /// token whose transfer is more expensive than a plain ERC-20, here by 30k gas.
-    function test_low_gas_pays_the_resource_lock() external {
+    /// @dev Once the token can be paid again anyone can finalise.
+    function test_recipient_can_receive_token_again() external {
+        StandardOrder memory order = _payTokenOrder();
+        payToken.setBlocked(recipient, true);
+
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finalise(order, recipientId);
+
+        payToken.setBlocked(recipient, false);
+        _finalise(order, recipientId);
+        assertEq(payToken.balanceOf(recipient), AMOUNT);
+    }
+
+    /// @dev A caller cannot starve the withdrawal of gas to have the recipient paid the resource lock. It takes a
+    /// token whose transfer is more expensive than a plain ERC-20, here by 30k gas. The order stays finalisable.
+    function test_low_gas_cannot_force_resource_lock() external {
         payToken.setTransferGas(30_000);
         StandardOrder memory order = _payTokenOrder();
         uint256 tokenId = order.inputs[0][0];
         bytes memory signatures = _signatures(order);
-        uint256 snapshot = vm.snapshotState();
 
-        // The lowest gas limit under which the finalisation succeeds.
-        bool finalised;
-        for (uint256 gasLimit = 100_000; gasLimit < 400_000 && !finalised; gasLimit += 2000) {
+        // The lowest gas limit under which The Compact falls back to the resource lock.
+        uint256 starvingGas;
+        for (uint256 gasLimit = 100_000; gasLimit < 400_000; gasLimit += 2000) {
             vm.prank(caller);
+            try hookless.finalise{ gas: gasLimit }(order, signatures, _solveParams(NOW), recipientId, hex"") {
+                break;
+            } catch (bytes memory err) {
+                if (bytes4(err) == HooklessInputSettlerCompact.WithdrawalFailed.selector) {
+                    starvingGas = gasLimit;
+                    break;
+                }
+            }
+        }
+        assertNotEq(starvingGas, 0, "no gas limit starves the withdrawal");
+
+        // Nothing happened.
+        _assertStatus(order, InputSettlerCompact.OrderStatus.None);
+        assertEq(theCompact.balanceOf(solver, tokenId), AMOUNT);
+        assertEq(theCompact.balanceOf(recipient, tokenId), 0);
+
+        // The recipient itself can finalise with as little gas and is then paid the resource lock.
+        uint256 snapshot = vm.snapshotState();
+        bool finalised;
+        for (uint256 gasLimit = starvingGas - 20_000; gasLimit <= starvingGas && !finalised; gasLimit += 2000) {
+            vm.prank(recipient);
             try hookless.finalise{ gas: gasLimit }(order, signatures, _solveParams(NOW), recipientId, hex"") {
                 finalised = true;
             } catch { }
         }
-        assertTrue(finalised, "no gas limit finalises");
+        assertTrue(finalised, "the recipient cannot finalise with low gas");
         assertEq(payToken.balanceOf(recipient), 0);
         assertEq(theCompact.balanceOf(recipient, tokenId), AMOUNT);
         _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
-
-        // With enough gas the recipient is paid the token.
         vm.revertToState(snapshot);
+
+        // With enough gas anyone finalises and the recipient is paid the token.
         _finalise(order, recipientId);
         assertEq(payToken.balanceOf(recipient), AMOUNT);
         assertEq(theCompact.balanceOf(recipient, tokenId), 0);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
     }
 
-    /// @dev A recipient that already holds the resource lock is paid the token like any other.
+    /// @dev A recipient that already holds the resource lock is finalised like any other: only a change counts.
     function test_recipient_holding_the_lock_is_paid_token() external {
         StandardOrder memory order = _payTokenOrder();
         uint256 tokenId = order.inputs[0][0];
@@ -122,9 +165,8 @@ contract HooklessInputSettlerCompactWithdrawalTest is HooklessInputSettlerCompac
 
     // --- Sponsor as order owner --- //
 
-    /// @dev A sponsor that the oracle attests as the solver of its own order is paid from its own lock. If the
-    /// withdrawal fails, the fallback transfers the lock to itself: the order is claimed and the sponsor keeps the
-    /// lock.
+    /// @dev A sponsor that the oracle attests as the solver of its own order is paid from its own lock. A withdrawal
+    /// lowers its balance of the lock, the fallback transfers the lock to itself and leaves the balance unchanged.
     function test_sponsor_as_solver() external {
         StandardOrder memory order = _payTokenOrder();
         uint256 tokenId = order.inputs[0][0];
@@ -137,9 +179,45 @@ contract HooklessInputSettlerCompactWithdrawalTest is HooklessInputSettlerCompac
 
         vm.revertToState(snapshot);
         payToken.setBlocked(solver, true);
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
         _finalise(order, solverId);
+
+        _finaliseAs(solver, order, solverId);
         assertEq(payToken.balanceOf(solver), 0);
         assertEq(theCompact.balanceOf(solver, tokenId), AMOUNT);
         _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
+    }
+
+    /// @dev Inputs that repeat the sponsor's lock are each withdrawn: the sponsor's balance falls by their sum.
+    function test_sponsor_as_solver_with_repeated_lock() external {
+        StandardOrder memory order =
+            _order(_deposit(solver, address(payToken), alwaysOkAllocatorLockTag, AMOUNT + 3), AMOUNT, _context());
+        uint256 tokenId = order.inputs[0][0];
+        uint256[2][] memory inputs = new uint256[2][](2);
+        inputs[0] = [tokenId, AMOUNT];
+        inputs[1] = [tokenId, 2];
+        order.inputs = inputs;
+        bytes32 solverId = bytes32(uint256(uint160(solver)));
+
+        _finalise(order, solverId);
+        assertEq(payToken.balanceOf(solver), AMOUNT + 2);
+        assertEq(theCompact.balanceOf(solver, tokenId), 1);
+    }
+
+    /// @dev Inputs that repeat the sponsor's lock and fall back to it fail the finalisation, however much of the lock
+    /// the sponsor holds.
+    function test_sponsor_as_solver_with_repeated_lock_cannot_receive_token() external {
+        StandardOrder memory order =
+            _order(_deposit(solver, address(payToken), alwaysOkAllocatorLockTag, 10), 6, _context());
+        uint256 tokenId = order.inputs[0][0];
+        uint256[2][] memory inputs = new uint256[2][](2);
+        inputs[0] = [tokenId, 6];
+        inputs[1] = [tokenId, 6];
+        order.inputs = inputs;
+        payToken.setBlocked(solver, true);
+
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finalise(order, bytes32(uint256(uint160(solver))));
+        assertEq(theCompact.balanceOf(solver, tokenId), 10);
     }
 }
