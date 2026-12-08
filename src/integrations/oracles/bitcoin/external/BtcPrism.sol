@@ -5,7 +5,7 @@ import { Endian } from "./Endian.sol";
 import "./interfaces/IBtcPrism.sol";
 
 // Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/BtcPrism.sol at
-// 3fc5546cec44ff4281d282700026e134886b0600, formatted with this repository's forge fmt. Change it there first, then
+// 3b713dc54c99b9cfc86b16e1d676c04dac1a77d2, formatted with this repository's forge fmt. Change it there first, then
 // vendor the new revision.
 
 // BtcPrism lets you prove that a Bitcoin transaction executed, on Ethereum. It
@@ -60,16 +60,17 @@ contract BtcPrism is IBtcPrism {
     // deeper reorg: a tip two periods above the segment's parent would count as no work.
     //
     // Known limits of the reorg depth:
-    // - A segment may cross one retarget and must win when it is submitted. A heavier fork
-    //   that wins only after a second retarget cannot be submitted. This needs the two
-    //   branches' difficulties after a common retarget to differ by more than 2.018x: a
-    //   timestamp Bitcoin Core rejects, or a majority reorg across a retarget. A fork at the
-    //   first block of a period against a tip at its last block is the same case: the full
-    //   period ties, so it cannot win.
-    // - Replacing d stored blocks takes d + 1 headers in one transaction. 2017 headers cost
-    //   17.39M gas, so under a 16,777,216 per-transaction gas cap the deepest equal-length
-    //   replacement is 1944 blocks. Measure it again for a chain with another cap or gas
-    //   schedule.
+    // - A segment may cross one retarget and must win when it is submitted, so a fork that
+    //   wins only after a second retarget cannot be submitted. Two cases need this:
+    //   - A fork at the first block of a period against a tip at its last block. On mainnet
+    //     both branches carry the same bits, the full period ties, and the next block would
+    //     be a second retarget.
+    //   - Branches whose difficulties after a common retarget differ by more than 2.018x.
+    //     That takes a timestamp Bitcoin Core rejects, or a majority reorg across a retarget.
+    // - Replacing d stored blocks with a branch at the same difficulty takes d + 1 headers in
+    //   one transaction. Measured, 2017 headers cost 17.39M gas, so under a 16,777,216
+    //   per-transaction gas cap the deepest such replacement is 1944 blocks. Measure it
+    //   again for a chain with another cap or gas schedule.
     uint256 constant MAX_ALLOWED_REORG = 2016;
     uint256 constant NUM_BLOCKS = 4032;
     bytes32[NUM_BLOCKS] public blockHashes;
