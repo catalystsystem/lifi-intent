@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import { Test } from "forge-std/Test.sol";
+import { Test, Vm } from "forge-std/Test.sol";
 
 import { BitcoinOracle } from "src/integrations/oracles/bitcoin/BitcoinOracle.sol";
 import { BtcPrism } from "src/integrations/oracles/bitcoin/external/BtcPrism.sol";
@@ -22,6 +22,7 @@ contract BitcoinOracleExclusiveTest is Test {
     event OutputFilled(
         bytes32 indexed orderId, bytes32 solver, uint32 timestamp, MandateOutput output, uint256 finalAmount
     );
+    event OutputClaimed(bytes32 indexed orderId, bytes32 outputId, bytes32 solver);
 
     uint32 constant DISPUTE_PERIOD = 131 minutes;
 
@@ -108,6 +109,13 @@ contract BitcoinOracleExclusiveTest is Test {
         token.approve(address(bitcoinOracle), collateralAmount);
         vm.prank(claimant);
         bitcoinOracle.claim(solver, orderId, output);
+    }
+
+    function _assertNoOutputClaimed() internal {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            assertTrue(logs[i].topics[0] != OutputClaimed.selector, "unexpected OutputClaimed");
+        }
     }
 
     // --- Fully exclusive (0xef) --- //
@@ -502,7 +510,9 @@ contract BitcoinOracleExclusiveTest is Test {
         vm.warp(startTime);
         uint256 collateralAmount = _claim(claimant, solver, orderId, output);
 
+        vm.recordLogs();
         _verify(orderId, output);
+        _assertNoOutputClaimed();
 
         // The payment is credited to exclusiveFor. The claim is neither credited nor resolved.
         assertTrue(_attested(exclusiveFor, orderId, uint32(BLOCK_TIME), output));
@@ -576,6 +586,8 @@ contract BitcoinOracleExclusiveTest is Test {
         uint32 startTime = uint32(BLOCK_TIME + 10 minutes);
         MandateOutput memory output = _output(_exclusiveUntil(exclusiveFor, startTime));
 
+        vm.expectEmit(address(bitcoinOracle));
+        emit OutputClaimed(orderId, bitcoinOracle.outputIdentifier(output), exclusiveFor);
         _verify(orderId, output);
 
         (bytes32 claimedSolver,,, address claimedBy,,) =
@@ -605,7 +617,11 @@ contract BitcoinOracleExclusiveTest is Test {
 
         MandateOutput memory output = _output(_exclusiveUntil(exclusiveFor, uint32(BLOCK_TIME + 10 minutes)));
         _verify(orderId, output);
+
+        // The second proof finds the claim taken: it emits no OutputClaimed.
+        vm.recordLogs();
         _verify(orderId, output);
+        _assertNoOutputClaimed();
 
         (bytes32 claimedSolver,,, address claimedBy,,) =
             bitcoinOracle._claimedOrder(orderId, bitcoinOracle.outputIdentifier(output));
