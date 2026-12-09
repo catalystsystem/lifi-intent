@@ -48,8 +48,11 @@ import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
  *   later payment is credited to whoever holds the claim.
  * - A solver that claims after startTime has to wait for the median time past of Bitcoin to reach startTime before
  *   paying. An earlier payment may be included in a block timestamped before startTime and credited to exclusiveFor.
+ * startTime of a 0xe0 output is meant to be far in the future, so that a payment of exclusiveFor lands before it with
+ * high probability and a wide margin; the open phase is a fallback.
  * Proving a fill of exclusiveFor takes the claim of a 0xe0 output if it is free, so that the output cannot be claimed
- * once it is proven filled. A claim made before that proof stands: both fills can then be attested, as 2 payments of
+ * once it is proven filled; this emits OutputClaimed with exclusiveFor as the solver. A claim made before that proof
+ * stands: both fills can then be attested, as 2 payments of
  * an open output by its claimed solver can, and whoever relies on the attestations settles the first it is given.
  *
  * The exclusive path has no optimistic route. A payment has to reach its confirmations and be proven within
@@ -471,10 +474,17 @@ contract BitcoinOracle is BaseInputOracle {
             OutputVerificationLib._isThisOutputSettler(output.settler);
             solver = exclusiveFor;
             if (exclusiveUntil != type(uint256).max) {
+                // A 0xe0 output is meant to have its startTime FAR in the future: far enough that any payment
+                // exclusiveFor issues, and that is mined, lands in a block timestamped before startTime with high
+                // probability and a wide margin on top. The open phase after startTime is a fallback, not a race.
                 // The output opens at exclusiveUntil. Take its claim, if nobody has, so that it cannot be claimed
                 // after it has been proven filled. No collateral is tied to a claim without a claimant.
-                ClaimedOrder storage claimedOrder = _claimedOrder[orderId][_outputIdentifier(output)];
-                if (claimedOrder.solver == bytes32(0)) claimedOrder.solver = exclusiveFor;
+                bytes32 outputId = _outputIdentifier(output);
+                ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
+                if (claimedOrder.solver == bytes32(0)) {
+                    claimedOrder.solver = exclusiveFor;
+                    emit OutputClaimed(orderId, outputId, exclusiveFor);
+                }
             }
         } else {
             solver = _resolveClaimed(timestamp, orderId, output);
