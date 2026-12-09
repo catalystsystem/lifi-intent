@@ -114,6 +114,18 @@ abstract contract BitcoinOracleBaseTest is Test {
         return abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), MULTIPLIER, exclusiveFor, startTime);
     }
 
+    function _unclosable(
+        uint8 window,
+        bytes32 exclusiveFor
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(bytes1(0xBF), window, exclusiveFor);
+    }
+
+    /// @notice An unclosable output for `solver`, the solver the helpers claim for.
+    function _unclosable() internal view returns (bytes memory) {
+        return _unclosable(WINDOW, solver);
+    }
+
     /// @notice The output paid by TX_ID of block 858615. The test contract is its oracle, so that it can ask the
     /// Bitcoin oracle what it attested as a messaging oracle would.
     function _output(
@@ -251,16 +263,20 @@ abstract contract BitcoinOracleBaseTest is Test {
         bytes memory open = _open();
         bytes memory exclusive = _exclusive(solver, CLAIM_TIME + 1);
 
-        bytes[4] memory contexts = [
+        bytes[6] memory contexts = [
             abi.encodePacked(open, bytes1(0)),
             abi.encodePacked(bytes1(0xB0), WINDOW, _id(user), bytes7(uint56(MULTIPLIER))),
             abi.encodePacked(exclusive, bytes1(0)),
-            abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), MULTIPLIER, solver, bytes3(0))
+            abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), MULTIPLIER, solver, bytes3(0)),
+            abi.encodePacked(_unclosable(), bytes1(0)),
+            abi.encodePacked(bytes1(0xBF), WINDOW, bytes31(solver))
         ];
         assertEq(contexts[0].length, 43);
         assertEq(contexts[1].length, 41);
         assertEq(contexts[2].length, 79);
         assertEq(contexts[3].length, 77);
+        assertEq(contexts[4].length, 35);
+        assertEq(contexts[5].length, 33);
 
         for (uint256 i; i < contexts.length; ++i) {
             MandateOutput memory output = _output(contexts[i]);
@@ -320,6 +336,18 @@ abstract contract BitcoinOracleBaseTest is Test {
 
     function test_revert_context_exclusive_for_nobody() external {
         MandateOutput memory output = _output(_exclusive(bytes32(0), CLAIM_TIME + 1));
+        vm.expectRevert(BitcoinOracle.ZeroValue.selector);
+        _claim(output);
+    }
+
+    function test_revert_context_unclosable_window_zero() external {
+        MandateOutput memory output = _output(_unclosable(0, solver));
+        vm.expectRevert(BitcoinOracle.ZeroValue.selector);
+        _claim(output);
+    }
+
+    function test_revert_context_unclosable_for_nobody() external {
+        MandateOutput memory output = _output(_unclosable(WINDOW, bytes32(0)));
         vm.expectRevert(BitcoinOracle.ZeroValue.selector);
         _claim(output);
     }
@@ -772,6 +800,154 @@ abstract contract BitcoinOracleBaseTest is Test {
         // The payment is the last output of its transaction: there is no output after it to read.
         vm.expectRevert(abi.encodeWithSignature("Panic(uint256)", 0x32));
         _verify(output, CLAIM_HEIGHT + 1);
+    }
+
+    // --- Unclosable outputs --- //
+
+    /// @notice An unclosable output is claimed for the solver it names, by any caller, and takes no bond.
+    function test_claim_unclosable(
+        address caller
+    ) external {
+        vm.assume(caller != address(oracle));
+        MandateOutput memory output = _output(_unclosable());
+        assertEq(output.context.length, 34);
+        uint256 callerBalance = token.balanceOf(caller);
+
+        // The token is not called: any call to it reverts during the claim.
+        bytes32 outputId = oracle.outputIdentifier(output);
+        vm.mockCallRevert(address(token), bytes(""), "token called");
+        vm.expectEmit();
+        emit OutputClaimed(orderId, outputId, solver);
+        vm.prank(caller);
+        oracle.claim(solver, orderId, output, FILL_DEADLINE);
+        vm.clearMockedCalls();
+
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
+        assertEq(token.balanceOf(caller), callerBalance);
+        assertEq(token.balanceOf(address(oracle)), 0);
+    }
+
+    /// @notice No other solver can be named, at any time.
+    function test_revert_claim_unclosable_for_another_solver(
+        bytes32 other,
+        uint32 time
+    ) external {
+        vm.assume(other != solver && other != bytes32(0));
+        time = uint32(bound(time, CLAIM_TIME, type(uint32).max));
+        MandateOutput memory output = _output(_unclosable());
+
+        vm.warp(time);
+        vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.ExclusiveTo.selector, solver));
+        vm.prank(claimant);
+        oracle.claim(other, orderId, output, type(uint32).max);
+    }
+
+    /// @notice A payment in the window is proven for the named solver with the time of the claim, also long after the
+    /// height at which the claim of another output could have been closed. Nothing is sent.
+    function test_verify_unclosable_long_after_the_window() external {
+        MandateOutput memory output = _output(_unclosable());
+        _claim(output);
+        _mine(WINDOW_END, WINDOW_END + 500);
+        vm.warp(FILL_DEADLINE + 3 days);
+
+        // The token is not called: any call to it reverts during the proof.
+        vm.mockCallRevert(address(token), bytes(""), "token called");
+        _verify(output, WINDOW_END);
+        vm.clearMockedCalls();
+
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Filled));
+        assertTrue(_fillAttested(output, solver, CLAIM_TIME));
+        // Nothing was taken at the claim and nothing is held.
+        assertEq(token.balanceOf(claimant), BOND);
+        assertEq(token.balanceOf(address(oracle)), 0);
+    }
+
+    /// @notice The window bounds the payment of an unclosable output as it does for any other.
+    function test_revert_verify_unclosable_outside_the_window() external {
+        MandateOutput memory output = _output(_unclosable());
+        _claim(output);
+
+        _mine(WINDOW_END + 1, WINDOW_END + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(BitcoinOracle.OutsideWindow.selector, CLAIM_HEIGHT, WINDOW, WINDOW_END + 1)
+        );
+        _verify(output, WINDOW_END + 1);
+    }
+
+    /// @notice The claim of an unclosable output is not closed, however far the light client is past the window: no
+    /// non-fill is attested and the payment can still be proven.
+    function test_revert_attest_not_filled_unclosable_claimed() external {
+        MandateOutput memory output = _output(_unclosable());
+        _claim(output);
+        vm.warp(FILL_DEADLINE + 1);
+
+        uint256[4] memory tips = [WINDOW_END + 8, WINDOW_END + 2016, WINDOW_END + 2017, WINDOW_END + 100_000];
+        for (uint256 i; i < tips.length; ++i) {
+            _setTip(tips[i]);
+            vm.expectRevert(BitcoinOracle.NotClosable.selector);
+            _attestNotFilled(output, FILL_DEADLINE);
+            assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
+            assertFalse(_nonFillAttested(output, FILL_DEADLINE));
+        }
+
+        _mine(CLAIM_HEIGHT + 1, WINDOW_END + 8);
+        _verify(output, CLAIM_HEIGHT + 1);
+        assertTrue(_fillAttested(output, solver, CLAIM_TIME));
+
+        vm.expectRevert(BitcoinOracle.AlreadyFilled.selector);
+        _attestNotFilled(output, FILL_DEADLINE);
+    }
+
+    /// @notice Once the light client no longer returns the hash of the block of the payment, the payment of an
+    /// unclosable output cannot be proven and its claim is still not closed: the output stays claimed for good, and
+    /// whoever relies on its non-fill waits for the order to expire.
+    function test_unclosable_stays_claimed_once_the_payment_is_too_old_to_prove() external {
+        if (_keepsEveryHash()) return;
+        MandateOutput memory output = _output(_unclosable());
+        _claim(output);
+        _mine(WINDOW_END, WINDOW_END + 2016);
+        vm.warp(FILL_DEADLINE + 1);
+
+        _setTip(WINDOW_END + 2017);
+        vm.expectRevert(abi.encodeWithSelector(BlockHashMismatch.selector, BLOCK_HASH, bytes32(0)));
+        _verify(output, WINDOW_END);
+        vm.expectRevert(BitcoinOracle.NotClosable.selector);
+        _attestNotFilled(output, FILL_DEADLINE);
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
+        assertFalse(_nonFillAttested(output, FILL_DEADLINE));
+    }
+
+    /// @notice An unclosable output that nobody claimed is attested as not filled once the deadline has passed.
+    function test_attest_not_filled_unclosable_without_claim() external {
+        MandateOutput memory output = _output(_unclosable());
+
+        vm.warp(FILL_DEADLINE);
+        vm.expectRevert(BitcoinOracle.FillDeadlineNotPassed.selector);
+        _attestNotFilled(output, FILL_DEADLINE);
+
+        vm.warp(FILL_DEADLINE + 1);
+        _attestNotFilled(output, FILL_DEADLINE);
+        assertTrue(_nonFillAttested(output, FILL_DEADLINE));
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.None));
+    }
+
+    /// @notice A claim made after a deadline does not stand in the way of the non-fill for that deadline, and is not
+    /// closed by it.
+    function test_attest_not_filled_unclosable_claimed_after_the_deadline() external {
+        MandateOutput memory output = _output(_unclosable());
+        vm.warp(FILL_DEADLINE + 1);
+        vm.prank(claimant);
+        oracle.claim(solver, orderId, output, type(uint32).max);
+
+        _attestNotFilled(output, FILL_DEADLINE);
+        assertTrue(_nonFillAttested(output, FILL_DEADLINE));
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
+
+        // For a deadline the claim is in time for, it is not closable.
+        vm.warp(FILL_DEADLINE + 3);
+        _setTip(WINDOW_END + 8);
+        vm.expectRevert(BitcoinOracle.NotClosable.selector);
+        _attestNotFilled(output, FILL_DEADLINE + 2);
     }
 
     // --- Collateral --- //

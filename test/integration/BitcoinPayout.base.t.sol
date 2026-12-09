@@ -272,15 +272,24 @@ abstract contract BitcoinPayoutFixture is Test {
         return abi.encodePacked(bytes1(0xbe), window, _id(bondRecipient), multiplier, exclusiveFor, startTime);
     }
 
-    /// @dev An output that is exclusive to `exclusiveFor` for good, with a window of `window` blocks and no bond.
+    /// @dev The context of an output a user pays: only `exclusiveFor` can be named the solver of its claim, the claim
+    /// takes no bond and is never closed. 0xbf | window (1) | exclusiveFor (32).
     function _context(
         uint8 window,
         bytes32 exclusiveFor
     ) internal pure returns (bytes memory) {
-        return _context(window, address(0), 0, exclusiveFor, NEVER);
+        return abi.encodePacked(bytes1(0xbf), window, exclusiveFor);
     }
 
-    /// @dev The context of the fixture: exclusive to `exclusiveFor` for good, a window of 2 blocks and no bond. The
+    /// @dev An output that is exclusive to `exclusiveFor` for good as well, with a window of 2 blocks and no bond,
+    /// whose claim is closed if it is not proven: 0xbe with a start time of 0xffffffff.
+    function _closableContext(
+        address exclusiveFor
+    ) internal pure returns (bytes memory) {
+        return _context(WINDOW, address(0), 0, _id(exclusiveFor), NEVER);
+    }
+
+    /// @dev The context of the fixture: unclosable and exclusive to `exclusiveFor`, with a window of 2 blocks. The
     /// oracle credits the fill to `exclusiveFor` once the output is claimed in its name.
     function _context(
         bytes32 exclusiveFor
@@ -401,8 +410,8 @@ abstract contract BitcoinPayoutFixture is Test {
  * implement the hooks below; what only one of them can do is tested next to its hooks.
  *
  * The actors: the solver is `order.user`. It locks the input and is the owner of the Bitcoin address of the order's
- * output. `user` is the EVM address of the user that pays that Bitcoin address: the output is exclusive to it for good
- * (0xbe with exclusiveFor = user and a start time of 0xffffffff), so only a claim in its name is accepted, the oracle
+ * output. `user` is the EVM address of the user that pays that Bitcoin address: the output is unclosable and exclusive
+ * to it (0xbf with exclusiveFor = user), so only a claim in its name is accepted, the claim is never closed, the oracle
  * credits the fill to it and the settler pays it. `relayer` makes every claim and submits every header, proof, non-fill
  * and finalisation, and has no part in any order. The user sends no transaction on this chain.
  */
@@ -529,7 +538,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         StandardOrder memory order = _order();
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _orderId(order);
-        assertEq(output.context.length, 78);
+        assertEq(output.context.length, 34);
 
         _lock(order);
         assertEq(_locked(), AMOUNT);
@@ -669,6 +678,88 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         // The fill keeps the time of the claim.
         _finalise(order, _id(user), CLAIM_TIME, _id(user));
         assertEq(_balance(user), AMOUNT);
+    }
+
+    // --- Unclosable outputs --- //
+
+    /// @dev The user paid in the window of the claim and nobody has proven the payment when the light client reaches
+    /// the height at which the claim of a closable output is closed, 858624, nor 16 blocks later. The claim of the
+    /// unclosable output the user was shown is not closed: no non-fill is attested, whoever asks, and the payment is
+    /// proven and the user paid when the proof comes.
+    function test_unclosable_output_paid_and_proven_late_is_not_closed_and_pays_the_user() external {
+        Payment memory payment = _paymentA();
+        StandardOrder memory order = _order();
+        MandateOutput memory output = order.outputs[0];
+        assertEq(output.context.length, 34);
+        assertEq(bytes1(output.context), bytes1(0xbf));
+        bytes32 orderId = _lockAndClaim(order, user);
+
+        uint256[2] memory heights = [CLOSE_HEIGHT, 858640];
+        for (uint256 i; i < heights.length; ++i) {
+            _mineTo(heights[i]);
+            assertGt(vm.getBlockTimestamp(), FILL_DEADLINE);
+            vm.expectRevert(BitcoinOracle.NotClosable.selector);
+            vm.prank(_solver());
+            bitcoinOracle.attestNotFilled(orderId, output, FILL_DEADLINE);
+            vm.expectRevert(BitcoinOracle.NotClosable.selector);
+            _attestNotFilled(orderId, output, FILL_DEADLINE);
+            assertFalse(_isNotFilledAttested(orderId, output, FILL_DEADLINE));
+            assertEq(uint8(_status(orderId, output)), uint8(BitcoinOracle.Status.Claimed));
+        }
+
+        assertLt(vm.getBlockTimestamp(), EXPIRES);
+        _prove(orderId, output, payment);
+        assertTrue(_isAttested(orderId, output, _id(user), CLAIM_TIME));
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
+        assertEq(_balance(user), AMOUNT);
+        assertEq(_balance(_solver()), 0);
+        assertEq(_locked(), 0);
+    }
+
+    /// @dev The output is claimed in the name of the user, who never pays. The claim is not closed and no non-fill
+    /// is attested, so the input stays locked until the order expires and then returns to the solver. An order with
+    /// an unclosable output needs an `expires` the solver accepts to wait for.
+    function test_unclosable_output_claimed_and_unpaid_returns_to_the_solver_at_expiry_only() external {
+        MandateOutput memory output = _output(_paymentA(), _context(user));
+        output.recipient = bytes32(bytes20(keccak256("a Bitcoin address that is never paid")));
+        StandardOrder memory order = _order(output, 0);
+        bytes32 orderId = _lockAndClaim(order, user);
+
+        _mineTo(858640);
+        assertGt(vm.getBlockTimestamp(), FILL_DEADLINE);
+        vm.expectRevert(BitcoinOracle.NotClosable.selector);
+        _attestNotFilled(orderId, output, FILL_DEADLINE);
+        assertEq(_locked(), AMOUNT);
+        _assertNotFinalisable(order, user, CLAIM_TIME);
+
+        _reclaim(order);
+        assertEq(_balance(_solver()), AMOUNT);
+        assertEq(_balance(user), 0);
+        assertEq(_locked(), 0);
+        // Not after the order has expired either.
+        vm.expectRevert(BitcoinOracle.NotClosable.selector);
+        _attestNotFilled(orderId, output, FILL_DEADLINE);
+    }
+
+    /// @dev Nobody can be named the solver of an unclosable output but the user it is exclusive to, at any time.
+    function test_revert_claim_unclosable_output_for_another_account() external {
+        StandardOrder memory order = _order();
+        MandateOutput memory output = order.outputs[0];
+        bytes32 orderId = _orderId(order);
+        _lock(order);
+
+        uint32[2] memory times = [CLAIM_TIME, FILL_DEADLINE];
+        address[3] memory others = [otherUser, relayer, _solver()];
+        for (uint256 i; i < times.length; ++i) {
+            vm.warp(times[i]);
+            for (uint256 j; j < others.length; ++j) {
+                vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.ExclusiveTo.selector, _id(user)));
+                _claim(orderId, output, _id(others[j]), order.fillDeadline);
+            }
+        }
+        _claim(orderId, output, _id(user), order.fillDeadline);
+        assertEq(uint8(_status(orderId, output)), uint8(BitcoinOracle.Status.Claimed));
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
     }
 
     // --- 2. Never paid --- //
@@ -1049,7 +1140,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
 
     /// @dev An output that is exclusive to the user until a start time is open from then on. Once it has come anyone
     /// can claim the output in another name and is credited for the payment of the user. The start time of an order
-    /// a user pays has to be 0xffffffff.
+    /// a user pays has to be 0xffffffff, or the output unclosable, which has no start time.
     function test_exclusive_output_with_a_start_time_pays_whoever_claims_from_then_on() external {
         Payment memory payment = _paymentA();
         uint32 startTime = CLAIM_TIME;

@@ -267,8 +267,8 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
     }
 
     /**
-     * @dev The output is claimed in the name of the user, who never pays. The claim is made while 858614 is the tip,
-     * with a window of 2 blocks: its last block is 858616. The claim can be closed once the light client is
+     * @dev A closable output (0xbe) is claimed in the name of the user, who never pays. The claim is made while 858614
+     * is the tip, with a window of 2 blocks: its last block is 858616. The claim can be closed once the light client is
      * max(8, confirmations + 3) blocks past the window, at `closeHeight`. Until then the non-fill reverts although the
      * fill deadline has passed. Then it closes the claim: the bond is sent to the solver by that call, the output can
      * no longer be proven or claimed and the order is refunded.
@@ -400,12 +400,14 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         _assertRefundedBeforeExpiry(order);
     }
 
-    // --- Non-fill: the race at the height of the timeout --- //
+    // --- Non-fill: the race at the height of the timeout, on a closable output --- //
 
-    /// @dev The user paid in the window of the claim and nobody has proven the payment when the light client reaches
-    /// the height from which the claim can be closed: 858624.
+    /// @dev The output is closable (0xbe), which an order a user pays should not be. The payment was made in the
+    /// window of the claim and nobody has proven it when the light client reaches the height from which the claim can
+    /// be closed: 858624.
     function _paidAndUnprovenAtTimeoutHeight() internal returns (StandardOrder memory order, bytes32 orderId) {
-        order = _order();
+        order = _order(_output(_paymentA(), _closableContext(user)), 0);
+        assertEq(order.outputs[0].context.length, 78);
         orderId = _lockAndClaim(order, user);
         // Payment A is in 858615, the first block of the window.
         _mineTo(858624);
@@ -414,9 +416,9 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         assertEq(uint8(_status(orderId, order.outputs[0])), uint8(BitcoinOracle.Status.Claimed));
     }
 
-    /// @dev Known behaviour. From the height of the timeout the proof of a payment made in the window and the
-    /// non-fill race, and the first to land wins. Here the proof lands first: the non-fill reverts from then on, the
-    /// order cannot be refunded on it and the user is paid.
+    /// @dev Known behaviour of a closable output. From the height of the timeout the proof of a payment made in the
+    /// window and the non-fill race, and the first to land wins. Here the proof lands first: the non-fill reverts from
+    /// then on, the order cannot be refunded on it and the user is paid.
     function test_known_race_at_timeout_height_proof_first_pays_the_user() external {
         Payment memory payment = _paymentA();
         (StandardOrder memory order, bytes32 orderId) = _paidAndUnprovenAtTimeoutHeight();
@@ -438,9 +440,11 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         assertEq(_locked(), 0);
     }
 
-    /// @dev Known behaviour. The same race, and the non-fill lands first: it closes the claim, the payment can no
-    /// longer be proven and the order is refunded. The user has paid on Bitcoin, in the window, and the solver takes
-    /// its input back. Whoever proves payments has to do so before the height of the timeout.
+    /// @dev Known behaviour of a closable output. The same race, and the non-fill lands first: it closes the claim,
+    /// the payment can no longer be proven and the order is refunded. The payer has paid on Bitcoin, in the window,
+    /// and the solver takes its input back. Whoever proves payments has to do so before the height of the timeout.
+    /// The output of an order a user pays is unclosable for this reason: see
+    /// test_unclosable_output_paid_and_proven_late_is_not_closed_and_pays_the_user.
     function test_known_race_at_timeout_height_non_fill_first_refunds_the_solver_although_the_user_paid() external {
         Payment memory payment = _paymentA();
         (StandardOrder memory order, bytes32 orderId) = _paidAndUnprovenAtTimeoutHeight();
@@ -459,10 +463,10 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         _assertRefundedBeforeExpiry(order);
     }
 
-    /// @dev 1 block before the height of the timeout there is no race: only the proof can land.
+    /// @dev 1 block before the height of the timeout there is no race on a closable output: only the proof can land.
     function test_one_block_before_timeout_height_only_the_proof_lands() external {
         Payment memory payment = _paymentA();
-        StandardOrder memory order = _order();
+        StandardOrder memory order = _order(_output(payment, _closableContext(user)), 0);
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _lockAndClaim(order, user);
         _mineTo(858623);

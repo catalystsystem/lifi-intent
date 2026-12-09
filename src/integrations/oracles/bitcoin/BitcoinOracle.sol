@@ -37,11 +37,17 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * claim. The proof attests the fill with the time of the claim. An output is claimed once: a claim cannot be given
  * up and the output cannot be claimed again.
  *
- * The context of an output is one of 2, each of 1 exact length. Integers are big-endian.
+ * The context of an output is one of 3, each of 1 exact length. Integers are big-endian.
  * - Open outputs: 0xB0 | window (1) | bondRecipient (32) | multiplier (8). Anyone can claim for any solver.
  * - Exclusive outputs: 0xBE | window (1) | bondRecipient (32) | multiplier (8) | exclusiveFor (32) | startTime (4).
  *   Before startTime only a claim that names exclusiveFor as the solver is accepted, from any caller. A startTime of
  *   0xffffffff makes the output exclusive for good.
+ * - Unclosable outputs: 0xBF | window (1) | exclusiveFor (32). Only a claim that names exclusiveFor as the solver is
+ *   accepted, at any time and from any caller. The claim takes no bond and is never closed: the output is proven or
+ *   stays claimed, and whoever relies on a non-fill of it waits for the order to expire. It is for an output paid by
+ *   a party that cannot prove the payment itself, as a user with a Bitcoin wallet: a proof is not cut off by a
+ *   non-fill, and can be given for as long as the light client serves the block of the payment. Anyone can make the
+ *   claim for the cost of gas, also if no payment follows.
  * Any other context is rejected, the empty context included. Auction contexts are not supported: a payment has to be
  * of exactly output.amount.
  * - window is the number of Bitcoin blocks after the height of the claim in which the payment has to be. 1 to 255.
@@ -55,7 +61,7 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * - Filled: verify proved a payment in the window. The bond is returned to whoever claimed.
  * - Closed: attestNotFilled found no proof once the light client was TIMEOUT_MIN_BLOCKS, or the confirmations of the
  *   output + TIMEOUT_CONFIRMATION_MARGIN if that is more, past the window. The bond goes to bondRecipient, however
- *   long after the window the claim is closed.
+ *   long after the window the claim is closed. A claim on an unclosable output never ends this way.
  *
  * attestNotFilled attests that an output was not filled by a deadline, in the form the output settlers use. The
  * deadline is named by the caller: whoever relies on the attestation has to rebuild it from the deadline of the
@@ -95,6 +101,8 @@ contract BitcoinOracle is BaseInputOracle {
     /// @dev The fill deadline named by the caller has not passed.
     error FillDeadlineNotPassed();
     error NotClaimed();
+    /// @dev The output is unclosable: its claim is proven or stays claimed.
+    error NotClosable();
     /// @dev The claim of the output was closed without a proof.
     error OutputClosed();
     /// @dev The payment is not in the window blocks after the height of the claim.
@@ -144,6 +152,9 @@ contract BitcoinOracle is BaseInputOracle {
     /// @dev Context of an exclusive output: the open context | exclusiveFor (32) | startTime (4).
     bytes1 constant EXCLUSIVE_OUTPUT = 0xBE;
     uint256 constant EXCLUSIVE_OUTPUT_LENGTH = 78;
+    /// @dev Context of an unclosable output: 0xBF | window (1) | exclusiveFor (32). It has no bond.
+    bytes1 constant UNCLOSABLE_OUTPUT = 0xBF;
+    uint256 constant UNCLOSABLE_OUTPUT_LENGTH = 34;
 
     /// @notice A claim can be closed once the light client is this many blocks past the window, or the confirmations
     /// of the output + TIMEOUT_CONFIRMATION_MARGIN if that is more.
@@ -207,6 +218,8 @@ contract BitcoinOracle is BaseInputOracle {
      * - 0xB0 | window (1) | bondRecipient (32) | multiplier (8): open output.
      * - 0xBE | window (1) | bondRecipient (32) | multiplier (8) | exclusiveFor (32) | startTime (4): before startTime
      *   the output can only be claimed for exclusiveFor.
+     * - 0xBF | window (1) | exclusiveFor (32): the output can only be claimed for exclusiveFor, has no bond and its
+     *   claim is not closed.
      * @param context Output context to be decoded.
      * @return window Number of blocks after the height of the claim in which the payment has to be. Not 0.
      * @return bondRecipient Receiver of the bond of a claim that is not proven. Not 0 if multiplier is not 0.
@@ -240,12 +253,19 @@ contract BitcoinOracle is BaseInputOracle {
             if (exclusiveFor == bytes32(0)) revert ZeroValue();
             uint32 startTime = uint32(bytes4(context[74:78]));
             exclusiveUntil = startTime == type(uint32).max ? type(uint256).max : startTime;
+        } else if (outputType == UNCLOSABLE_OUTPUT) {
+            if (contextLength != UNCLOSABLE_OUTPUT_LENGTH) revert UnsupportedContext();
+            exclusiveFor = bytes32(context[2:34]);
+            if (exclusiveFor == bytes32(0)) revert ZeroValue();
+            exclusiveUntil = type(uint256).max;
         } else {
             revert UnsupportedContext();
         }
 
         window = uint8(context[1]);
         if (window == 0) revert ZeroValue();
+        // An unclosable output has no bond.
+        if (outputType == UNCLOSABLE_OUTPUT) return (window, bytes32(0), 0, exclusiveFor, exclusiveUntil);
         bondRecipient = bytes32(context[2:34]);
         multiplier = uint64(bytes8(context[34:42]));
         // The bond is sent to an address of this chain.
@@ -413,9 +433,10 @@ contract BitcoinOracle is BaseInputOracle {
     /**
      * @notice Claims an output for a solver. The payment has to be in the window blocks after the current height of
      * the light client.
-     * @dev Anyone can claim, for any solver. Before the start time of an exclusive output the solver has to be its
-     * exclusiveFor. An output is claimed once.
+     * @dev Anyone can claim, for any solver. Before the start time of an exclusive output, and at any time for an
+     * unclosable output, the solver has to be its exclusiveFor. An output is claimed once.
      * The caller provides output.amount * multiplier of the collateral token. It is returned if the fill is proven.
+     * An unclosable output takes none.
      * @param solver Identifier to set as the solver.
      * @param orderId Input chain order identifier.
      * @param output The output to claim.
@@ -524,7 +545,8 @@ contract BitcoinOracle is BaseInputOracle {
      * An output that was claimed at or before fillDeadline is attested once its claim is closed. This call closes a
      * claim that has not been proven once the light client is far enough past the window of the claim, and sends
      * the bond to bondRecipient. If the token refuses to pay it, the call reverts and the claim stays open. The close
-     * stands for every deadline. If the output has been proven the call reverts.
+     * stands for every deadline. If the output has been proven the call reverts. The claim of an unclosable output is
+     * not closed: the call reverts for it at any height.
      * An output that is not claimed, or was claimed after fillDeadline, is attested as it is, also if it has been
      * proven: a fill of such a claim has a time after fillDeadline.
      * @param orderId Input chain order identifier.
@@ -549,6 +571,7 @@ contract BitcoinOracle is BaseInputOracle {
         if (status != Status.None && claimedOrder.claimTimestamp <= fillDeadline) {
             if (status == Status.Filled) revert AlreadyFilled();
             if (status == Status.Claimed) {
+                if (output.context[0] == UNCLOSABLE_OUTPUT) revert NotClosable();
                 uint256 tip = _getLatestBlockHeight();
                 uint256 windowEnd = uint256(claimedOrder.claimHeight) + window;
                 uint256 margin = uint256(_getNumConfirmations(output.token)) + TIMEOUT_CONFIRMATION_MARGIN;

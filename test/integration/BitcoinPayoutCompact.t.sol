@@ -180,13 +180,13 @@ contract BitcoinPayoutCompactTest is InputSettlerCompactTestBase, BitcoinPayoutS
 
     // --- The window and the close of a claim --- //
 
-    /// @dev The payment is mined in the last block of the window of the claim and is proven 7 blocks later, the last
-    /// height at which the claim cannot be closed. The order is finalised to the user before `expires`, and no
-    /// non-fill is attested for its deadline from then on.
+    /// @dev The output is closable (0xbe). The payment is mined in the last block of the window of the claim and is
+    /// proven 7 blocks later, the last height at which the claim cannot be closed. The order is finalised to the user
+    /// before `expires`, and no non-fill is attested for its deadline from then on.
     function test_payment_in_the_window_is_proven_and_finalised_before_expiry() external {
         Payment memory payment = _paymentC();
         assertEq(payment.blockNum, WINDOW_END);
-        StandardOrder memory order = _order(_output(payment, _context(user)), 0);
+        StandardOrder memory order = _order(_output(payment, _closableContext(user)), 0);
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _lockAndClaim(order, user);
 
@@ -212,14 +212,15 @@ contract BitcoinPayoutCompactTest is InputSettlerCompactTestBase, BitcoinPayoutS
         assertEq(_locked(), 0);
     }
 
-    /// @dev Accepted behaviour. The user paid in the window of the claim, and the claim is closed by a non-fill
-    /// before anyone has proven the payment. The payment can no longer be proven and the order cannot be finalised,
+    /// @dev Accepted behaviour of a closable output (0xbe), which an order a user pays should not have: its output is
+    /// unclosable. The payer paid in the window of the claim, and the claim is closed by a non-fill before anyone has
+    /// proven the payment. The payment can no longer be proven and the order cannot be finalised,
     /// although `expires` has not come and the resource lock is still in place. The Compact settler has no
     /// refundOnNonFill: the lock stays with the solver until it withdraws it. The user has paid on Bitcoin and is
     /// not paid. Whoever proves payments has to do so before the height of the timeout.
     function test_accepted_claim_closed_before_the_proof_cannot_be_finalised_while_the_lock_is_in_place() external {
         Payment memory payment = _paymentA();
-        StandardOrder memory order = _order();
+        StandardOrder memory order = _order(_output(payment, _closableContext(user)), 0);
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _lockAndClaim(order, user);
 
