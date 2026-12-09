@@ -50,12 +50,12 @@ import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
  *   later payment is credited to whoever holds the claim.
  * - A solver that claims after startTime has to wait for the median time past of Bitcoin to reach startTime before
  *   paying. An earlier payment may be included in a block timestamped before startTime and credited to exclusiveFor.
- * startTime of a 0xe0 output is meant to be far in the future, so that a payment of exclusiveFor lands before it with
- * high probability and a wide margin; the open phase is a fallback.
+ * startTime of a 0xe0 output is meant to be far in the future: far enough that a payment of exclusiveFor is mined,
+ * confirmed and proven before it with high probability and a wide margin. The open phase is a fallback.
  * Proving a fill of exclusiveFor takes the claim of a 0xe0 output if it is free, so that the output cannot be claimed
  * once it is proven filled; this emits OutputClaimed with exclusiveFor as the solver. A claim made before that proof
- * stands: both fills can then be attested, as 2 payments of
- * an open output by its claimed solver can, and whoever relies on the attestations settles the first it is given.
+ * stands: both fills can then be attested, as 2 payments of an open output by its claimed solver can, and whoever
+ * relies on the attestations settles the first it is given.
  *
  * The exclusive path has no optimistic route. A payment has to reach its confirmations and be proven within
  * CAN_VALIDATE_OUTPUTS_FOR of its block's timestamp, or it can never be proven.
@@ -88,6 +88,13 @@ contract BitcoinOracle is BaseInputOracle {
     );
     event OutputVerified(bytes32 verificationContext);
 
+    /**
+     * @notice A solver was written to the claim of an output. Emitted in 2 cases:
+     * - claim: a claimant posted collateral for solver. The claim can be disputed and optimistically verified.
+     * - A proof of an exclusive fill of a 0xe0 output took its free claim for exclusiveFor. Nobody posted collateral:
+     *   the claim only stops the output from being claimed again, and cannot be disputed or optimistically verified.
+     * The claimant of _claimedOrder is set in the first case only.
+     */
     event OutputClaimed(bytes32 indexed orderId, bytes32 outputId, bytes32 solver);
     event OutputDisputed(bytes32 indexed orderId, bytes32 outputId);
     event OutputOptimisticallyVerified(bytes32 indexed orderId, bytes32 outputId);
@@ -477,8 +484,9 @@ contract BitcoinOracle is BaseInputOracle {
             solver = exclusiveFor;
             if (exclusiveUntil != type(uint256).max) {
                 // A 0xe0 output is meant to have its startTime FAR in the future: far enough that any payment
-                // exclusiveFor issues, and that is mined, lands in a block timestamped before startTime with high
-                // probability and a wide margin on top. The open phase after startTime is a fallback, not a race.
+                // exclusiveFor issues is mined in a block timestamped before startTime, confirmed and proven here
+                // before startTime, with high probability and a wide margin on top. A proof that lands after
+                // startTime leaves a claim made in between standing. The open phase is a fallback, not a race.
                 // The output opens at exclusiveUntil. Take its claim, if nobody has, so that it cannot be claimed
                 // after it has been proven filled. No collateral is tied to a claim without a claimant.
                 bytes32 outputId = _outputIdentifier(output);
