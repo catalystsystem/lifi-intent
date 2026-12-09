@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import { Math } from "openzeppelin/utils/math/Math.sol";
-
 import { LibAddress } from "../../libs/LibAddress.sol";
 
 import { OrderPurchase } from "../types/OrderPurchaseType.sol";
@@ -138,7 +136,7 @@ contract HooklessInputSettlerEscrow is InputSettlerEscrow, PurchaseFee {
         for (uint256 i; i < numInputs; ++i) {
             uint256[2] calldata input = inputs[i];
             // The fee is rounded down: the solver is never paid less than its exact share.
-            uint256 feeAmount = Math.mulDiv(input[1], fee, PURCHASE_FEE_DENOM);
+            uint256 feeAmount = _calcFee(input[1], fee);
             _transferFromSender(input[0], solver, input[1] - feeAmount);
             if (feeAmount > 0) _transferFromSender(input[0], feeRecipient, feeAmount);
         }

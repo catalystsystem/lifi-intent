@@ -78,4 +78,23 @@ abstract contract PurchaseFee is Ownable {
         // Emit associated event.
         emit PurchaseFeeChanged(oldPurchaseFee, nextPurchaseFee);
     }
+
+    /**
+     * @notice Helper function to compute the fee.
+     * @param amount To compute fee of.
+     * @param fee Fee to subtract from amount. Is percentage and PURCHASE_FEE_DENOM based.
+     * @return amountFee Fee
+     */
+    function _calcFee(
+        uint256 amount,
+        uint256 fee
+    ) internal pure returns (uint256 amountFee) {
+        unchecked {
+            // Check if amount * fee overflows. If it does, don't take the fee.
+            if (fee == 0 || amount >= type(uint256).max / fee) return amountFee = 0;
+            // The above check ensures that amount * fee < type(uint256).max.
+            // amount >= amount * fee / PURCHASE_FEE_DENOM since fee < PURCHASE_FEE_DENOM
+            return amountFee = (amount * fee) / PURCHASE_FEE_DENOM;
+        }
+    }
 }
