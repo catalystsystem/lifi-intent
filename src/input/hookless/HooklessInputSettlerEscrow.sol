@@ -22,7 +22,8 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  * inputs are collected when the order is opened: wait for the opening to be final before paying.
  *
  * Differences to InputSettlerEscrow:
- * - `finalise` is open to anyone. `destination` has to be the order owner and `call` has to be empty.
+ * - `finalise` is open to anyone. `destination` has to be the order owner and `call` has to be empty. An overload
+ * without `destination` and `call` finalises to the order owner.
  * - Anyone can purchase an order without a signature. The purchaser pays the inputs: the solver is paid them less the
  * purchase fee, which goes to the owner. The fee is set by the owner and bounded by MAX_PURCHASE_FEE. The signed
  * `purchaseOrder` of InputSettlerEscrow reverts.
@@ -86,6 +87,27 @@ contract HooklessInputSettlerEscrow is InputSettlerEscrow, PurchaseFee {
         _validateFills(order.fillDeadline, order.inputOracle, order.outputs, orderId, solveParams);
 
         _finalise(order, orderId, solveParams[0].solver, destination);
+    }
+
+    /**
+     * @notice Finalises a proven order, paying its inputs to the order owner. Anyone can call this function.
+     * @dev Finalise is not blocked after the expiry of orders.
+     * @param order StandardOrder description of the intent.
+     * @param solveParams List of solve parameters for when the outputs were filled
+     */
+    function finalise(
+        StandardOrder calldata order,
+        SolveParams[] calldata solveParams
+    ) external virtual {
+        _validateInputChain(order.originChainId);
+
+        bytes32 orderId = order.orderIdentifier();
+        bytes32 orderOwner = _purchaseGetOrderOwner(orderId, solveParams);
+        _validateDestination(orderOwner);
+
+        _validateFills(order.fillDeadline, order.inputOracle, order.outputs, orderId, solveParams);
+
+        _finalise(order, orderId, solveParams[0].solver, orderOwner);
     }
 
     // --- Purchase Order --- //

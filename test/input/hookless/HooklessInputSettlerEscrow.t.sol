@@ -1101,6 +1101,105 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         assertEq(token.balanceOf(address(settler)), AMOUNT);
     }
 
+    // --- Finalise to the order owner --- //
+
+    /// @dev Anyone finalises without naming a destination. The solver the input oracle attested is paid.
+    function test_finalise_to_owner(
+        uint128 amount,
+        address caller,
+        uint32 fillTime
+    ) external {
+        vm.assume(caller != recipient && caller != address(settler));
+        fillTime = uint32(bound(fillTime, 0, fillDeadline));
+        StandardOrder memory order = _order(address(token), amount, address(this));
+        bytes32 orderId = _open(order);
+        _attest(order, recipientId, fillTime);
+        uint256 callerBalance = token.balanceOf(caller);
+
+        vm.expectEmit();
+        emit InputSettlerBase.Finalised(orderId, recipientId, recipientId);
+        vm.prank(caller);
+        settler.finalise(order, _solveParams(recipientId, fillTime));
+
+        assertEq(token.balanceOf(recipient), amount);
+        assertEq(token.balanceOf(caller), callerBalance);
+        assertEq(token.balanceOf(address(settler)), 0);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Claimed);
+    }
+
+    /// @dev A dirty solver identifier is the destination: its rightmost 20 bytes are paid.
+    function test_finalise_to_owner_pays_rightmost_20_bytes_of_solver(
+        uint96 dirt,
+        address account
+    ) external {
+        vm.assume(account != address(0) && account != address(settler));
+        bytes32 dirtyId = bytes32(uint256(dirt) << 160 | uint160(account));
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        bytes32 orderId = _open(order);
+        _attest(order, dirtyId, fillDeadline);
+        uint256 balanceBefore = token.balanceOf(account);
+
+        vm.expectEmit();
+        emit InputSettlerBase.Finalised(orderId, dirtyId, dirtyId);
+        vm.prank(anyone);
+        settler.finalise(order, _solveParams(dirtyId, fillDeadline));
+
+        assertEq(token.balanceOf(account) - balanceBefore, AMOUNT);
+        assertEq(token.balanceOf(address(settler)), 0);
+    }
+
+    function test_finalise_to_owner_revert_solver_address_zero(
+        uint96 dirt
+    ) external {
+        bytes32 zeroAddressId = bytes32(uint256(dirt) << 160);
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        _open(order);
+        _attest(order, zeroAddressId, fillDeadline);
+
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        settler.finalise(order, _solveParams(zeroAddressId, fillDeadline));
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+    }
+
+    /// @dev A purchased order is finalised to the purchaser.
+    function test_finalise_to_owner_pays_purchaser() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, alwaysYesOracle);
+        bytes32 orderId = _open(order);
+        _purchase(order, recipientId);
+
+        vm.expectEmit();
+        emit InputSettlerBase.Finalised(orderId, recipientId, purchaser.toIdentifier());
+        vm.prank(anyone);
+        settler.finalise(order, _solveParams());
+
+        assertEq(token.balanceOf(purchaser), AMOUNT);
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(token.balanceOf(address(settler)), 0);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Claimed);
+    }
+
+    function test_finalise_to_owner_revert_not_attested_or_twice() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        _open(order);
+        // A second order keeps the escrow funded: only the status stops a second payment.
+        StandardOrder memory other = _order(AMOUNT);
+        other.nonce = 1;
+        _open(other);
+
+        vm.expectRevert(InvalidProofSeries.selector);
+        settler.finalise(order, _solveParams());
+
+        _attest(order, recipientId, fillDeadline);
+        settler.finalise(order, _solveParams());
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        settler.finalise(order, _solveParams());
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        settler.finalise(order, _solveParams(), recipientId, hex"");
+
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+    }
+
     function test_finalise_revert_not_opened() external {
         StandardOrder memory order = _order(AMOUNT);
         // The escrow holds the input of another order.
@@ -1692,5 +1791,16 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         vm.prank(anyone);
         settler.refund(order);
         vm.snapshotGasLastCall("inputSettler", "hooklessEscrowRefund");
+    }
+
+    /// forge-config: default.isolate = true
+    function test_finalise_to_owner_gas() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        _open(order);
+
+        _attest(order, recipientId, fillDeadline);
+        vm.prank(anyone);
+        settler.finalise(order, _solveParams());
+        vm.snapshotGasLastCall("inputSettler", "hooklessEscrowFinaliseToOwner");
     }
 }
