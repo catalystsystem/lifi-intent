@@ -41,6 +41,12 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  * - The purchase fee is set by `owner()`. The name comes from the Ownable pattern, not from owning anything: the
  * owner holds no part of the contract, its orders or their funds. It can only schedule the fee, bounded by
  * MAX_PURCHASE_FEE and applied after a delay, and is paid it. Without an owner, purchases take no fee.
+ * - There is no `refundOnNonFill`: this contract does not read the proof of a non-fill and returns nothing on it.
+ * The allocator decides whether and when it observes that proof: it can then let the sponsor withdraw or reuse the
+ * locked tokens before the order expires, and refuse to authorise a later claim.
+ * - An oracle that attests a non-fill may refuse the proof of a fill of that output from then on. An order that was
+ * filled and not proven before that can then never be finalised, whatever the allocator does. A fill has to be
+ * proven before the oracle gives it up.
  */
 contract HooklessInputSettlerCompact is InputSettlerCompact, PurchaseFee {
     using LibAddress for address;
