@@ -18,22 +18,21 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  *
  * The settler does not check what the order's outputs ask for, only that their fills are proven. Whoever shows a user
  * an address to pay against an order has to validate the order first: that its outputs ask for that payment, that the
- * fill of its first output is credited to the user, that its inputs, input oracle and deadlines are as agreed, and that
- * The Compact will honour the claim, which depends on the lock, its allocator and the sponsor's authorisation.
+ * fill of its first output is credited to the user, and that its inputs, input oracle and deadlines are as agreed. The
+ * Compact has to honour the claim: check the lock, its allocator and the sponsor's authorisation before paying.
  *
  * Differences to InputSettlerCompact:
  * - `finalise` is open to anyone. `destination` has to be the order owner and `call` has to be empty.
+ * - If The Compact cannot withdraw an input to an owner without a lock tag, it transfers the resource lock instead.
+ * Only the owner can finalise an order that way: for anyone else it reverts.
  * - Anyone can purchase an order without a signature. The purchaser pays the inputs: the solver is paid them less the
  * purchase fee, which goes to the owner. The fee is set by the owner and bounded by MAX_PURCHASE_FEE. The signed
  * `purchaseOrder` of InputSettlerCompact reverts.
  * - EIP-712 domain "OIFHooklessCompact".
  *
  * @dev
- * - As anyone can finalise an order, its inputs may be paid out unexpectedly, at any time and by anyone.
- * - The Compact pays the order owner as the claimant `destination`: an owner without a lock tag is paid the
- * underlying tokens. If that withdrawal fails, The Compact transfers the resource lock instead. Only the owner can
- * finalise an order that way, for anyone else the finalisation reverts: a caller cannot starve the withdrawal of gas
- * to leave the owner with the resource lock. An owner that cannot receive a token has to finalise the order itself.
+ * - As anyone can finalise an order, its inputs may be paid out unexpectedly, at any time before it expires and by
+ * anyone.
  * - Fee-on-transfer tokens are not supported.
  * - A purchase pays the solver the purchaser names before anything is proven. The purchaser carries the risk: if the
  * fill is credited to another solver, or the order is never filled or proven, or it expires first, the purchaser is
