@@ -13,6 +13,7 @@ fs_permissions = [
     { access = "read-write", path = "./script/wormhole.json" },
     { access = "read-write", path = "./script/polymer.json" },
     { access = "read", path = "./test/oracle/broadcaster/payloads/ethereum-sepolia" },
+    { access = "read", path = "./test/oracle/bitcoin/vectors" },
 ]
 
 [profile.default.symbolic]

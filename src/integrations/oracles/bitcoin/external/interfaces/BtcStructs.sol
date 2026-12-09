@@ -39,7 +39,7 @@ struct BitcoinTx {
      */
     bool validFormat;
     /**
-     * @dev Version. Must be 1 or 2.
+     * @dev Version. Must be 1, 2 or 3.
      */
     uint32 version;
     /**
