@@ -14,7 +14,7 @@ import { MockERC20 } from "../../mocks/MockERC20.sol";
 import "./blocksinfo.t.sol";
 
 /**
- * @notice Claims, proves, attests non-fills and withdraws for a fixed set of outputs, in any order, while the light
+ * @notice Claims, proves and attests non-fills for a fixed set of outputs, in any order, while the light
  * client and the clock of this chain move. Every output is paid by TX_ID of block 858615: the handler places that
  * block at heights of its choice. Calls the oracle rejects are caught: the oracle decides what is allowed.
  */
@@ -46,7 +46,6 @@ contract BitcoinOracleHandler is Test {
     uint256 public fills;
     uint256 public closes;
     uint256 public nonFills;
-    uint256 public withdrawn;
 
     constructor() {
         token = new MockERC20("Mock ERC20", "MOCK", 18);
@@ -167,17 +166,6 @@ contract BitcoinOracleHandler is Test {
         } catch { }
     }
 
-    function withdraw(
-        uint256 actor
-    ) external {
-        actor = bound(actor, 0, NUM_ACTORS);
-        address account = actor == NUM_ACTORS ? BOND_RECIPIENT : actors[actor];
-        uint256 balance = token.balanceOf(account);
-        vm.prank(account);
-        oracle.withdraw();
-        withdrawn += token.balanceOf(account) - balance;
-    }
-
     /// @notice Bitcoin produces blocks. The last of them may hold the payment.
     function mine(
         uint256 blocks,
@@ -228,15 +216,14 @@ contract BitcoinOracleInvariantTest is Test {
         oracle = handler.oracle();
         token = handler.token();
 
-        bytes4[] memory selectors = new bytes4[](8);
+        bytes4[] memory selectors = new bytes4[](7);
         selectors[0] = BitcoinOracleHandler.claim.selector;
         selectors[1] = BitcoinOracleHandler.verify.selector;
         selectors[2] = BitcoinOracleHandler.attestNotFilled.selector;
-        selectors[3] = BitcoinOracleHandler.withdraw.selector;
-        selectors[4] = BitcoinOracleHandler.mine.selector;
-        selectors[5] = BitcoinOracleHandler.lowerTip.selector;
-        selectors[6] = BitcoinOracleHandler.warp.selector;
-        selectors[7] = BitcoinOracleHandler.donate.selector;
+        selectors[3] = BitcoinOracleHandler.mine.selector;
+        selectors[4] = BitcoinOracleHandler.lowerTip.selector;
+        selectors[5] = BitcoinOracleHandler.warp.selector;
+        selectors[6] = BitcoinOracleHandler.donate.selector;
         targetContract(address(handler));
         targetSelector(FuzzSelector({ addr: address(handler), selectors: selectors }));
     }
@@ -253,20 +240,16 @@ contract BitcoinOracleInvariantTest is Test {
 
     /**
      * @notice The collateral the oracle holds is the bonds of the outputs that are claimed and neither filled nor
-     * closed, the collateral credited and not yet withdrawn, and what was sent to it unasked.
+     * closed, and what was sent to it unasked: the bond of an output leaves with the call that fills or closes it.
      */
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 256
-    function invariant_collateral_held_is_locked_bonds_and_credited_balances() external view {
+    function invariant_collateral_held_is_locked_bonds() external view {
         uint256 locked;
         for (uint256 order; order < handler.NUM_ORDERS(); ++order) {
             if (handler.status(order) == BitcoinOracle.Status.Claimed) locked += handler.bondOf(order);
         }
-        uint256 credited = oracle.collateralOf(handler.BOND_RECIPIENT());
-        for (uint256 i; i < 3; ++i) {
-            credited += oracle.collateralOf(handler.actors(i));
-        }
-        assertEq(token.balanceOf(address(oracle)), locked + credited + handler.donated());
+        assertEq(token.balanceOf(address(oracle)), locked + handler.donated());
     }
 
     /**
@@ -322,9 +305,8 @@ contract BitcoinOracleInvariantTest is Test {
         assertEq(uint8(handler.status(1)), uint8(BitcoinOracle.Status.None));
         assertEq(handler.nonFills(), 2);
 
-        handler.withdraw(0);
-        handler.withdraw(3);
-        assertEq(handler.withdrawn(), 2 * handler.bondOf(0));
+        // Both bonds have left the oracle: the one of order 0 to its claimant, the one of order 2 to the recipient.
+        assertEq(token.balanceOf(handler.BOND_RECIPIENT()), handler.bondOf(2));
         assertEq(token.balanceOf(address(oracle)), 0);
     }
 }

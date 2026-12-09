@@ -9,6 +9,7 @@ import { StandardOrder } from "../../src/input/types/StandardOrderType.sol";
 import { BitcoinOracle } from "../../src/integrations/oracles/bitcoin/BitcoinOracle.sol";
 import { ScriptMismatch } from "../../src/integrations/oracles/bitcoin/external/library/BtcProof.sol";
 import { BaseInputOracle } from "../../src/oracles/BaseInputOracle.sol";
+import { IERC20 } from "openzeppelin/token/ERC20/IERC20.sol";
 
 import { InputSettlerEscrowTestBase } from "../input/escrow/InputSettlerEscrow.base.t.sol";
 import { MockERC20 } from "../mocks/MockERC20.sol";
@@ -269,8 +270,8 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
      * @dev The output is claimed in the name of the user, who never pays. The claim is made while 858614 is the tip,
      * with a window of 2 blocks: its last block is 858616. The claim can be closed once the light client is
      * max(8, confirmations + 3) blocks past the window, at `closeHeight`. Until then the non-fill reverts although the
-     * fill deadline has passed. Then it closes the claim: the bond goes to the solver, the output can no longer be
-     * proven or claimed and the order is refunded.
+     * fill deadline has passed. Then it closes the claim: the bond is sent to the solver by that call, the output can
+     * no longer be proven or claimed and the order is refunded.
      */
     function _claimedUnpaidOrderIsRefundedOnceClosed(
         uint8 confirmations,
@@ -303,12 +304,16 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
 
         _mineTo(closeHeight);
         vm.expectEmit();
-        emit BitcoinOracle.CollateralCredited(solver, bond);
-        vm.expectEmit();
         emit BitcoinOracle.OutputNotFilled(orderId, output, FILL_DEADLINE);
+        vm.expectEmit(address(collateral));
+        emit IERC20.Transfer(address(bitcoinOracle), solver, bond);
         _attestNotFilled(orderId, output, FILL_DEADLINE);
         assertTrue(_isNotFilledAttested(orderId, output, FILL_DEADLINE));
         assertEq(uint8(_status(orderId, output)), uint8(BitcoinOracle.Status.Closed));
+        // The solver was left unpaid and has the bond of the claim.
+        assertEq(collateral.balanceOf(solver), bond);
+        assertEq(collateral.balanceOf(relayer), 0);
+        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
 
         // Closed for good: no proof and no other claim.
         vm.expectRevert(BitcoinOracle.OutputClosed.selector);
@@ -319,13 +324,6 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
 
         _refundOnNonFill(order);
         _assertRefundedBeforeExpiry(order);
-
-        // The solver was left unpaid and collects the bond of the claim.
-        assertEq(bitcoinOracle.collateralOf(relayer), 0);
-        vm.prank(solver);
-        bitcoinOracle.withdraw();
-        assertEq(collateral.balanceOf(solver), bond);
-        assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
     }
 
     /// @dev 1 confirmation: 8 blocks past the window. 858616 + 8 = 858624.

@@ -205,9 +205,7 @@ contract BitcoinOracleEscrowTest is Test {
         _finalise(order, OPEN_TIME + 5 minutes);
         assertEq(token.balanceOf(solver), INPUT);
 
-        // The bond is returned.
-        vm.prank(solver);
-        bitcoinOracle.withdraw();
+        // The bond was returned by the proof.
         assertEq(collateral.balanceOf(solver), BOND);
 
         // No non-fill can be attested for the deadline of the order.
@@ -283,9 +281,7 @@ contract BitcoinOracleEscrowTest is Test {
         assertLt(block.timestamp, EXPIRES);
         assertEq(token.balanceOf(swapper), INPUT);
 
-        // The swapper also receives the bond.
-        vm.prank(swapper);
-        bitcoinOracle.withdraw();
+        // The swapper also received the bond, from the close.
         assertEq(collateral.balanceOf(swapper), BOND);
         assertEq(collateral.balanceOf(solver), 0);
     }

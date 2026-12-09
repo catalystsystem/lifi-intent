@@ -29,7 +29,8 @@ abstract contract BitcoinOracleBaseTest is Test {
     );
     event OutputVerified(bytes32 verificationContext);
     event OutputNotFilled(bytes32 indexed orderId, MandateOutput output, uint32 fillDeadline);
-    event CollateralCredited(address indexed account, uint256 amount);
+    /// @dev Of the collateral token.
+    event Transfer(address indexed from, address indexed to, uint256 value);
 
     bytes30 constant BITCOIN_AS_TOKEN = 0x000000000000000000000000BC0000000000000000000000000000000000;
 
@@ -479,7 +480,7 @@ abstract contract BitcoinOracleBaseTest is Test {
     }
 
     /// @notice An exclusive output claimed before its start time is proven as an open one: the fill is attested for
-    /// exclusiveFor and the bond is credited to whoever claimed.
+    /// exclusiveFor and the bond is sent to whoever claimed.
     function test_exclusive_claim_verify() external {
         bytes32 exclusiveFor = keccak256("exclusiveFor");
         MandateOutput memory output = _output(_exclusive(exclusiveFor, type(uint32).max));
@@ -494,8 +495,8 @@ abstract contract BitcoinOracleBaseTest is Test {
 
         assertTrue(_fillAttested(output, exclusiveFor, CLAIM_TIME));
         assertFalse(_fillAttested(output, solver, CLAIM_TIME));
-        assertEq(oracle.collateralOf(claimant), BOND);
-        assertEq(oracle.collateralOf(user), 0);
+        assertEq(token.balanceOf(claimant), BOND);
+        assertEq(token.balanceOf(user), 0);
 
         vm.expectRevert(BitcoinOracle.AlreadyFilled.selector);
         _attestNotFilled(output, FILL_DEADLINE);
@@ -552,11 +553,12 @@ abstract contract BitcoinOracleBaseTest is Test {
         vm.warp(FILL_DEADLINE + 1 days);
 
         vm.expectEmit();
-        emit CollateralCredited(claimant, BOND);
-        vm.expectEmit();
         emit OutputFilled(orderId, solver, CLAIM_TIME, output, output.amount);
         vm.expectEmit();
         emit OutputVerified(TX_ID);
+        // The bond is sent last, by the proof itself.
+        vm.expectEmit(address(token));
+        emit Transfer(address(oracle), claimant, BOND);
         _verify(output, CLAIM_HEIGHT + 1);
         vm.snapshotGasLastCall("oracle", string.concat(_name(), "Verify"));
 
@@ -573,9 +575,9 @@ abstract contract BitcoinOracleBaseTest is Test {
         vm.prank(anyone);
         assertFalse(oracle.hasAttested(payloads));
 
-        // The bond is credited to whoever claimed, not sent.
-        assertEq(oracle.collateralOf(claimant), BOND);
-        assertEq(token.balanceOf(address(oracle)), BOND);
+        // The bond is sent to whoever claimed.
+        assertEq(token.balanceOf(claimant), BOND);
+        assertEq(token.balanceOf(address(oracle)), 0);
     }
 
     function test_verify_in_the_last_block_of_the_window() external {
@@ -636,7 +638,7 @@ abstract contract BitcoinOracleBaseTest is Test {
 
         vm.expectRevert(BitcoinOracle.AlreadyFilled.selector);
         _verify(output, CLAIM_HEIGHT + 1);
-        assertEq(oracle.collateralOf(claimant), BOND);
+        assertEq(token.balanceOf(claimant), BOND);
     }
 
     function test_revert_verify_not_enough_confirmations() external {
@@ -722,8 +724,9 @@ abstract contract BitcoinOracleBaseTest is Test {
         vm.snapshotGasLastCall("oracle", string.concat(_name(), "VerifyWithEmbed"));
 
         assertTrue(_fillAttested(output, solver, CLAIM_TIME));
-        // There was no bond.
-        assertEq(oracle.collateralOf(claimant), 0);
+        // There was no bond: nothing was taken from whoever claimed and nothing is held.
+        assertEq(token.balanceOf(claimant), BOND);
+        assertEq(token.balanceOf(address(oracle)), 0);
     }
 
     /// @notice An output that asks for no data output is filled by a payment that has one.
@@ -773,77 +776,111 @@ abstract contract BitcoinOracleBaseTest is Test {
 
     // --- Collateral --- //
 
-    function test_withdraw() external {
+    /// @notice The proof sends the bond back to whoever claimed, and to nobody else.
+    function test_verify_sends_the_bond_to_the_claimant() external {
         MandateOutput memory output = _output();
         _claim(output);
+        assertEq(token.balanceOf(claimant), 0);
+        assertEq(token.balanceOf(address(oracle)), BOND);
         _mine(CLAIM_HEIGHT + 1, CLAIM_HEIGHT + 1);
-        _verify(output, CLAIM_HEIGHT + 1);
 
-        vm.prank(claimant);
-        oracle.withdraw();
-        vm.snapshotGasLastCall("oracle", string.concat(_name(), "Withdraw"));
+        _verify(output, CLAIM_HEIGHT + 1);
 
         assertEq(token.balanceOf(claimant), BOND);
         assertEq(token.balanceOf(address(oracle)), 0);
-        assertEq(oracle.collateralOf(claimant), 0);
-
-        // Nothing is left to collect.
-        vm.prank(claimant);
-        oracle.withdraw();
-        assertEq(token.balanceOf(claimant), BOND);
+        assertEq(token.balanceOf(user), 0);
+        assertEq(token.balanceOf(anyone), 0);
     }
 
-    function test_withdraw_nothing(
-        address account
-    ) external {
-        MandateOutput memory output = _output();
+    function test_verify_without_bond_sends_nothing() external {
+        MandateOutput memory output = _output(_open(WINDOW, bytes32(0), 0));
         _claim(output);
-        vm.assume(account != address(oracle));
+        _mine(CLAIM_HEIGHT + 1, CLAIM_HEIGHT + 1);
 
-        uint256 balance = token.balanceOf(account);
         // The token is not called, not even for 0.
         vm.expectCall(address(token), abi.encodeWithSelector(IERC20.transfer.selector), 0);
-        vm.prank(account);
-        oracle.withdraw();
-        assertEq(token.balanceOf(account), balance);
-        assertEq(token.balanceOf(address(oracle)), BOND);
+        _verify(output, CLAIM_HEIGHT + 1);
+
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Filled));
+        assertTrue(_fillAttested(output, solver, CLAIM_TIME));
     }
 
     /**
-     * @notice Collateral is credited and collected, not sent: a recipient the token refuses does not stop the output
-     * from being closed, loses nothing by a withdrawal that fails, and is paid once when the token pays again.
+     * @notice Accepted risk. The bond is sent by the proof: while the token refuses to pay whoever claimed, the fill
+     * cannot be proven. The claim can still be closed, which forfeits the bond.
      */
-    function test_withdraw_after_the_token_refused_the_recipient() external {
+    function test_revert_verify_while_the_token_refuses_the_claimant() external {
+        MandateOutput memory output = _output();
+        _claim(output);
+        _mine(CLAIM_HEIGHT + 1, CLAIM_HEIGHT + 1);
+
+        bytes memory transferToClaimant = abi.encodeWithSelector(IERC20.transfer.selector, claimant);
+        vm.mockCallRevert(address(token), transferToClaimant, "refused");
+
+        vm.expectRevert();
+        _verify(output, CLAIM_HEIGHT + 1);
+        // Nothing of the proof stands.
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
+        assertFalse(_fillAttested(output, solver, CLAIM_TIME));
+        assertEq(token.balanceOf(address(oracle)), BOND);
+
+        // The claim is closed in spite of the payment, as the bond recipient can be paid.
+        _setTip(WINDOW_END + 8);
+        vm.warp(FILL_DEADLINE + 1);
+        _attestNotFilled(output, FILL_DEADLINE);
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
+        assertEq(token.balanceOf(user), BOND);
+        assertEq(token.balanceOf(claimant), 0);
+    }
+
+    /// @notice The same proof passes once the token pays whoever claimed again.
+    function test_verify_after_the_token_refused_the_claimant() external {
+        MandateOutput memory output = _output();
+        _claim(output);
+        _mine(CLAIM_HEIGHT + 1, CLAIM_HEIGHT + 1);
+
+        vm.mockCallRevert(address(token), abi.encodeWithSelector(IERC20.transfer.selector, claimant), "refused");
+        vm.expectRevert();
+        _verify(output, CLAIM_HEIGHT + 1);
+
+        vm.clearMockedCalls();
+        _mine(CLAIM_HEIGHT + 1, CLAIM_HEIGHT + 1);
+        _verify(output, CLAIM_HEIGHT + 1);
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Filled));
+        assertTrue(_fillAttested(output, solver, CLAIM_TIME));
+        assertEq(token.balanceOf(claimant), BOND);
+    }
+
+    /**
+     * @notice Accepted risk. The bond is sent by the close: while the token refuses to pay the bond recipient, the
+     * claim cannot be closed and no non-fill is attested. It is closed once the token pays again.
+     */
+    function test_revert_attest_not_filled_while_the_token_refuses_the_bond_recipient() external {
         MandateOutput memory output = _output();
         _claim(output);
         _setTip(WINDOW_END + 8);
         vm.warp(FILL_DEADLINE + 1);
 
-        // The token refuses every transfer to the bond recipient.
-        bytes memory transferToUser = abi.encodeWithSelector(IERC20.transfer.selector, user);
-        vm.mockCallRevert(address(token), transferToUser, "refused");
+        vm.mockCallRevert(address(token), abi.encodeWithSelector(IERC20.transfer.selector, user), "refused");
 
-        _attestNotFilled(output, FILL_DEADLINE);
-        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
-        assertTrue(_nonFillAttested(output, FILL_DEADLINE));
-        assertEq(oracle.collateralOf(user), BOND);
-
-        vm.prank(user);
         vm.expectRevert();
-        oracle.withdraw();
-        assertEq(oracle.collateralOf(user), BOND);
+        _attestNotFilled(output, FILL_DEADLINE);
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
+        assertFalse(_nonFillAttested(output, FILL_DEADLINE));
         assertEq(token.balanceOf(address(oracle)), BOND);
 
         vm.clearMockedCalls();
-        vm.prank(user);
-        oracle.withdraw();
-        assertEq(token.balanceOf(user), BOND);
-        assertEq(oracle.collateralOf(user), 0);
-
-        vm.prank(user);
-        oracle.withdraw();
+        _setTip(WINDOW_END + 8);
+        _attestNotFilled(output, FILL_DEADLINE);
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
+        assertTrue(_nonFillAttested(output, FILL_DEADLINE));
         assertEq(token.balanceOf(user), BOND);
         assertEq(token.balanceOf(address(oracle)), 0);
+
+        // A repeated call attests again and sends nothing.
+        vm.expectCall(address(token), abi.encodeWithSelector(IERC20.transfer.selector), 0);
+        _attestNotFilled(output, FILL_DEADLINE);
+        assertEq(token.balanceOf(user), BOND);
     }
 
     // --- Non-fill of an output without a claim --- //
@@ -949,9 +986,10 @@ abstract contract BitcoinOracleBaseTest is Test {
 
             _setTip(WINDOW_END + margins[i]);
             vm.expectEmit();
-            emit CollateralCredited(user, BOND);
-            vm.expectEmit();
             emit OutputNotFilled(orderId, output, FILL_DEADLINE);
+            // The bond is sent last, by the close itself.
+            vm.expectEmit(address(token));
+            emit Transfer(address(oracle), user, BOND);
             _attestNotFilled(output, FILL_DEADLINE);
             if (confirmations[i] == 1) {
                 vm.snapshotGasLastCall("oracle", string.concat(_name(), "AttestNotFilledTimeout"));
@@ -960,8 +998,8 @@ abstract contract BitcoinOracleBaseTest is Test {
             assertTrue(_nonFillAttested(output, FILL_DEADLINE));
             assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
             // The bond is forfeited to the recipient the output names.
-            assertEq(oracle.collateralOf(user), BOND);
-            assertEq(oracle.collateralOf(claimant), 0);
+            assertEq(token.balanceOf(user), BOND);
+            assertEq(token.balanceOf(claimant), 0);
 
             vm.revertToState(snapshot);
         }
@@ -1018,8 +1056,8 @@ abstract contract BitcoinOracleBaseTest is Test {
         _attestNotFilled(output, FILL_DEADLINE);
         assertTrue(_fillAttested(output, solver, CLAIM_TIME));
         assertFalse(_nonFillAttested(output, FILL_DEADLINE));
-        assertEq(oracle.collateralOf(claimant), BOND);
-        assertEq(oracle.collateralOf(user), 0);
+        assertEq(token.balanceOf(claimant), BOND);
+        assertEq(token.balanceOf(user), 0);
 
         vm.revertToState(snapshot);
 
@@ -1028,11 +1066,11 @@ abstract contract BitcoinOracleBaseTest is Test {
         _verify(output, WINDOW_END);
         assertFalse(_fillAttested(output, solver, CLAIM_TIME));
         assertTrue(_nonFillAttested(output, FILL_DEADLINE));
-        assertEq(oracle.collateralOf(claimant), 0);
-        assertEq(oracle.collateralOf(user), BOND);
+        assertEq(token.balanceOf(claimant), 0);
+        assertEq(token.balanceOf(user), BOND);
     }
 
-    /// @notice A closed output is attested again, for any deadline that has passed, and nothing more is credited.
+    /// @notice A closed output is attested again, for any deadline that has passed, and nothing more is sent.
     function test_attest_not_filled_closed_again() external {
         MandateOutput memory output = _output();
         _claim(output);
@@ -1048,46 +1086,45 @@ abstract contract BitcoinOracleBaseTest is Test {
 
         assertTrue(_nonFillAttested(output, CLAIM_TIME));
         assertTrue(_nonFillAttested(output, CLAIM_TIME - 1));
-        assertEq(oracle.collateralOf(user), BOND);
-        assertEq(token.balanceOf(address(oracle)), BOND);
+        // The bond was sent once, by the call that closed the claim.
+        assertEq(token.balanceOf(user), BOND);
+        assertEq(token.balanceOf(address(oracle)), 0);
     }
 
-    function test_attest_not_filled_without_bond_credits_nothing() external {
+    function test_attest_not_filled_without_bond_sends_nothing() external {
         MandateOutput memory output = _output(_open(WINDOW, bytes32(0), 0));
         _claim(output);
         vm.warp(FILL_DEADLINE + 1);
         _setTip(WINDOW_END + 8);
 
+        // The token is not called, not even for 0.
+        vm.expectCall(address(token), abi.encodeWithSelector(IERC20.transfer.selector), 0);
         _attestNotFilled(output, FILL_DEADLINE);
         assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
-        assertEq(oracle.collateralOf(address(0)), 0);
-        assertEq(oracle.collateralOf(claimant), 0);
+        // There was no bond: nothing was taken from whoever claimed and nothing is held.
+        assertEq(token.balanceOf(address(0)), 0);
+        assertEq(token.balanceOf(claimant), BOND);
+        assertEq(token.balanceOf(address(oracle)), 0);
     }
 
-    /// @notice The bond is forfeited while the fill could still have been proven, and returned once it cannot be:
-    /// the light client returns the hash of the last block of the window until its head is 2016 blocks above it.
-    function test_attest_not_filled_bond_once_the_window_is_too_old() external {
+    /// @notice The bond of a claim that is not proven goes to the bond recipient however late the claim is closed, also
+    /// once the light client no longer returns the hash of any block of the window.
+    function test_attest_not_filled_bond_to_the_recipient_at_any_age() external {
         MandateOutput memory output = _output();
         _claim(output);
         vm.warp(FILL_DEADLINE + 1);
 
-        uint256 snapshot = vm.snapshotState();
-        _setTip(WINDOW_END + 2016);
-        _attestNotFilled(output, FILL_DEADLINE);
-        assertEq(oracle.collateralOf(user), BOND);
-        assertEq(oracle.collateralOf(claimant), 0);
-        vm.revertToState(snapshot);
-
-        _setTip(WINDOW_END + 2017);
-        _attestNotFilled(output, FILL_DEADLINE);
-        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
-        assertTrue(_nonFillAttested(output, FILL_DEADLINE));
-        if (_keepsEveryHash()) {
-            assertEq(oracle.collateralOf(user), BOND);
-            assertEq(oracle.collateralOf(claimant), 0);
-        } else {
-            assertEq(oracle.collateralOf(user), 0);
-            assertEq(oracle.collateralOf(claimant), BOND);
+        uint256[3] memory tips = [WINDOW_END + 2016, WINDOW_END + 2017, WINDOW_END + 100_000];
+        for (uint256 i; i < tips.length; ++i) {
+            uint256 snapshot = vm.snapshotState();
+            _setTip(tips[i]);
+            _attestNotFilled(output, FILL_DEADLINE);
+            assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
+            assertTrue(_nonFillAttested(output, FILL_DEADLINE));
+            assertEq(token.balanceOf(user), BOND);
+            assertEq(token.balanceOf(claimant), 0);
+            assertEq(token.balanceOf(address(oracle)), 0);
+            vm.revertToState(snapshot);
         }
     }
 
@@ -1113,12 +1150,12 @@ abstract contract BitcoinOracleBaseTest is Test {
         _attestNotFilled(output, CLAIM_TIME - 1);
         assertTrue(_nonFillAttested(output, CLAIM_TIME - 1));
         assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
-        assertEq(oracle.collateralOf(user), 0);
+        assertEq(token.balanceOf(user), 0);
 
         _mine(CLAIM_HEIGHT + 1, CLAIM_HEIGHT + 1);
         _verify(output, CLAIM_HEIGHT + 1);
         assertTrue(_fillAttested(output, solver, CLAIM_TIME));
-        assertEq(oracle.collateralOf(claimant), BOND);
+        assertEq(token.balanceOf(claimant), BOND);
 
         // Also once it is filled.
         _attestNotFilled(output, CLAIM_TIME - 2);
@@ -1144,11 +1181,11 @@ abstract contract BitcoinOracleBaseTest is Test {
         vm.warp(lateClaim + 1);
         _attestNotFilled(output, FILL_DEADLINE);
         assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
-        assertEq(oracle.collateralOf(user), 0);
+        assertEq(token.balanceOf(user), 0);
 
         _attestNotFilled(output, lateClaim);
         assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
-        assertEq(oracle.collateralOf(user), BOND);
+        assertEq(token.balanceOf(user), BOND);
     }
 
     /// @notice The deadline is not known to the oracle: once the timeout height is reached, any deadline that has
@@ -1163,7 +1200,7 @@ abstract contract BitcoinOracleBaseTest is Test {
 
         _attestNotFilled(output, CLAIM_TIME);
         assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
-        assertEq(oracle.collateralOf(user), BOND);
+        assertEq(token.balanceOf(user), BOND);
         assertTrue(_nonFillAttested(output, CLAIM_TIME));
         assertFalse(_nonFillAttested(output, FILL_DEADLINE));
 

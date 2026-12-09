@@ -49,14 +49,13 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  *   then claim the output for the cost of gas and leave it unpaid. Only a payment proven for the solver of that
  *   claim fills the output from then on.
  * - bondRecipient receives the bond of a claim that is not proven. It is an address of this chain as an identifier,
- *   and has to be able to call withdraw: a bond credited to an account that cannot, as this contract, stays here.
+ *   and has to be able to receive COLLATERAL_TOKEN. A bond sent to this contract stays here.
  *
  * A claimed output ends in 1 of 2 ways:
  * - Filled: verify proved a payment in the window. The bond is returned to whoever claimed.
  * - Closed: attestNotFilled found no proof once the light client was TIMEOUT_MIN_BLOCKS, or the confirmations of the
- *   output + TIMEOUT_CONFIRMATION_MARGIN if that is more, past the window. The bond goes to bondRecipient, unless the
- *   light client has stopped serving the hash of the last block of the window: no fill can then be proven by anyone
- *   and the bond is returned.
+ *   output + TIMEOUT_CONFIRMATION_MARGIN if that is more, past the window. The bond goes to bondRecipient, however
+ *   long after the window the claim is closed.
  *
  * attestNotFilled attests that an output was not filled by a deadline, in the form the output settlers use. The
  * deadline is named by the caller: whoever relies on the attestation has to rebuild it from the deadline of the
@@ -70,6 +69,12 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * output that names them and is claimed. A Bitcoin address has to be used for 1 order only.
  *
  * COLLATERAL_TOKEN has to transfer exactly the amount asked for and must not change balances on its own.
+ *
+ * A bond is sent by the call that settles it: verify sends it to whoever claimed and attestNotFilled sends it when it
+ * closes a claim. Nothing is sent, and the token is not called, for a bond of 0. If the token refuses to pay the
+ * receiver of a bond that is not 0, as a token that can freeze accounts does, the call reverts: a fill cannot be
+ * proven while whoever claimed cannot be paid, and a claim cannot be closed while the receiver of its bond cannot. A
+ * solver should pay only for a claim made by an account it trusts to stay payable, as its own.
  *
  * 0xB17C012
  */
@@ -107,7 +112,6 @@ contract BitcoinOracle is BaseInputOracle {
     /// @dev Same event as the output settlers emit, for oracles that read events. fillDeadline is named by the
     /// caller and has to be validated against the order.
     event OutputNotFilled(bytes32 indexed orderId, MandateOutput output, uint32 fillDeadline);
-    event CollateralCredited(address indexed account, uint256 amount);
 
     enum Status {
         None,
@@ -128,9 +132,6 @@ contract BitcoinOracle is BaseInputOracle {
     }
 
     mapping(bytes32 orderId => mapping(bytes32 outputId => ClaimedOrder)) public _claimedOrder;
-
-    /// @notice Collateral that an account can collect through withdraw.
-    mapping(address account => uint256 amount) public collateralOf;
 
     /// @notice The Bitcoin Identifier (0xBC) is set in the 20'th byte (from right). This ensures
     /// implementations that are only reading the last 20 bytes, still notice this is a Bitcoin address.
@@ -185,15 +186,6 @@ contract BitcoinOracle is BaseInputOracle {
         uint256 blockNum
     ) internal view virtual returns (bytes32 blockHash) {
         return blockHash = IBtcPrism(LIGHT_CLIENT).getBlockHash(blockNum);
-    }
-
-    /**
-     * @notice Number of blocks below the head of the light client for which _getBlockHash returns a hash. A payment in
-     * a block further down cannot be proven.
-     * @dev Is intended to be overwritten if another SPV client than Prism is used.
-     */
-    function _provableDepth() internal view virtual returns (uint256) {
-        return 2016;
     }
 
     // --- Output Identifiers --- //
@@ -256,7 +248,7 @@ contract BitcoinOracle is BaseInputOracle {
         if (window == 0) revert ZeroValue();
         bondRecipient = bytes32(context[2:34]);
         multiplier = uint64(bytes8(context[34:42]));
-        // The bond is credited to an address of this chain.
+        // The bond is sent to an address of this chain.
         LibAddress.validatedCleanAddress(uint256(bondRecipient));
         if (multiplier != 0 && bondRecipient == bytes32(0)) revert ZeroValue();
     }
@@ -474,7 +466,7 @@ contract BitcoinOracle is BaseInputOracle {
      * @notice Proves that a claimed output has been paid on Bitcoin, in the window blocks after the height of its
      * claim and with the confirmations it asks for.
      * @dev Attests the fill for the solver of the claim, with the time of the claim as the time of the fill. The
-     * bond is credited to the caller of claim. An output is proven once.
+     * bond is sent to the caller of claim: if the token refuses to pay it, the call reverts. An output is proven once.
      * @param orderId Input chain order identifier.
      * @param output Output to prove has been filled.
      * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
@@ -516,10 +508,11 @@ contract BitcoinOracle is BaseInputOracle {
             MandateOutputEncodingLib.hashFillDescription(solver, orderId, claimTimestamp, output);
         _attestations[block.chainid][output.oracle][address(this).toIdentifier()][fillDescriptionHash] = true;
 
-        _credit(claimedOrder.claimant, output.amount * multiplier);
-
         emit OutputFilled(orderId, solver, claimTimestamp, output, output.amount);
         emit OutputVerified(inclusionProof.txId);
+
+        // The output is filled and attested. The external call is last.
+        _sendCollateral(claimedOrder.claimant, output.amount * multiplier);
     }
 
     // --- Non-Fill --- //
@@ -529,9 +522,9 @@ contract BitcoinOracle is BaseInputOracle {
      * @dev Permissionless. fillDeadline is named by the caller: the input settler rebuilds the attestation from the
      * deadline of the order, so an attestation for another deadline is inert.
      * An output that was claimed at or before fillDeadline is attested once its claim is closed. This call closes a
-     * claim that has not been proven once the light client is far enough past the window of the claim, and credits
-     * the bond: to bondRecipient, or to the caller of claim if the light client no longer serves the hash of the last
-     * block of the window. The close stands for every deadline. If the output has been proven the call reverts.
+     * claim that has not been proven once the light client is far enough past the window of the claim, and sends
+     * the bond to bondRecipient. If the token refuses to pay it, the call reverts and the claim stays open. The close
+     * stands for every deadline. If the output has been proven the call reverts.
      * An output that is not claimed, or was claimed after fillDeadline, is attested as it is, also if it has been
      * proven: a fill of such a claim has a time after fillDeadline.
      * @param orderId Input chain order identifier.
@@ -551,6 +544,8 @@ contract BitcoinOracle is BaseInputOracle {
 
         ClaimedOrder storage claimedOrder = _claimedOrder[orderId][_outputIdentifier(output)];
         Status status = claimedOrder.status;
+        // Whether this call closes the claim.
+        bool closes;
         if (status != Status.None && claimedOrder.claimTimestamp <= fillDeadline) {
             if (status == Status.Filled) revert AlreadyFilled();
             if (status == Status.Claimed) {
@@ -561,16 +556,7 @@ contract BitcoinOracle is BaseInputOracle {
                 if (tip < windowEnd + margin) revert TooEarly();
 
                 claimedOrder.status = Status.Closed;
-
-                // Unchecked: tip >= windowEnd + margin.
-                bool provable;
-                unchecked {
-                    provable = tip - windowEnd <= _provableDepth();
-                }
-                _credit(
-                    provable ? address(uint160(uint256(bondRecipient))) : claimedOrder.claimant,
-                    output.amount * multiplier
-                );
+                closes = true;
             }
         }
 
@@ -579,28 +565,23 @@ contract BitcoinOracle is BaseInputOracle {
         _attestations[block.chainid][output.oracle][address(this).toIdentifier()][notFilledDescriptionHash] = true;
 
         emit OutputNotFilled(orderId, output, fillDeadline);
+
+        // The claim is closed and the non-fill attested. The external call is last.
+        if (closes) _sendCollateral(address(uint160(uint256(bondRecipient))), output.amount * multiplier);
     }
 
     // --- Collateral --- //
 
-    function _credit(
-        address account,
+    /**
+     * @notice Sends a bond to its receiver. Nothing is sent, and the token is not called, for 0.
+     * @dev Called last by verify and attestNotFilled, after the output is settled. Reverts if the token refuses the
+     * transfer, and the settlement with it.
+     */
+    function _sendCollateral(
+        address to,
         uint256 amount
     ) internal {
         if (amount == 0) return;
-        collateralOf[account] += amount;
-        emit CollateralCredited(account, amount);
-    }
-
-    /**
-     * @notice Pays out the collateral credited to the caller.
-     * @dev Collateral is credited and not sent, so that an account the token cannot pay does not block a proof or a
-     * non-fill.
-     */
-    function withdraw() external {
-        uint256 amount = collateralOf[msg.sender];
-        if (amount == 0) return;
-        delete collateralOf[msg.sender];
-        SafeERC20.safeTransfer(COLLATERAL_TOKEN, msg.sender, amount);
+        SafeERC20.safeTransfer(COLLATERAL_TOKEN, to, amount);
     }
 }

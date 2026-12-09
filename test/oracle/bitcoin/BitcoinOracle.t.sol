@@ -167,7 +167,9 @@ contract BitcoinOraclePrismTest is Test {
         oracle.verify(orderId, output, BLOCK_HEIGHT, _proof(), TX_OUTPUT_INDEX);
 
         assertTrue(_fillAttested(output, CLAIM_TIME));
-        assertEq(oracle.collateralOf(claimant), SATS_AMOUNT * MULTIPLIER);
+        // The bond is back with the claimant.
+        assertEq(token.balanceOf(claimant), type(uint128).max);
+        assertEq(token.balanceOf(address(oracle)), 0);
     }
 
     /// @notice A payment in a block the light client already has when the output is claimed does not count.
@@ -385,14 +387,14 @@ contract BitcoinOraclePrismTimeoutTest is Test {
             _advance(headers, WINDOW_END + margins[i]);
             oracle.attestNotFilled(orderId, output, FILL_DEADLINE);
             assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Closed));
-            assertEq(oracle.collateralOf(user), BOND);
+            assertEq(token.balanceOf(user), BOND);
 
             vm.revertToState(snapshot);
         }
     }
 
     /// @notice BtcPrism returns the hash of the last block of the window until its head is 2016 blocks above it. The
-    /// bond is forfeited up to that height and returned from the next.
+    /// bond is forfeited to the bond recipient on both sides of that height.
     function test_bond_destination_at_the_depth_the_light_client_serves() external {
         bytes memory headers = _deploy();
         MandateOutput memory output = _output(1);
@@ -403,14 +405,14 @@ contract BitcoinOraclePrismTimeoutTest is Test {
 
         uint256 snapshot = vm.snapshotState();
         oracle.attestNotFilled(orderId, output, FILL_DEADLINE);
-        assertEq(oracle.collateralOf(user), BOND);
-        assertEq(oracle.collateralOf(claimant), 0);
+        assertEq(token.balanceOf(user), BOND);
+        assertEq(token.balanceOf(claimant), 0);
         vm.revertToState(snapshot);
 
         _advance(headers, WINDOW_END + 2017);
         assertEq(prism.getBlockHash(WINDOW_END), bytes32(0));
         oracle.attestNotFilled(orderId, output, FILL_DEADLINE);
-        assertEq(oracle.collateralOf(user), 0);
-        assertEq(oracle.collateralOf(claimant), BOND);
+        assertEq(token.balanceOf(user), BOND);
+        assertEq(token.balanceOf(claimant), 0);
     }
 }

@@ -1035,12 +1035,9 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         assertTrue(_isAttested(orderId, output, _id(solverAccount), CLAIM_TIME));
         assertFalse(_isAttested(orderId, output, _id(user), CLAIM_TIME));
 
-        // The bond is credited to whoever claimed, and collected by it.
-        assertEq(bitcoinOracle.collateralOf(_solver()), collateralAmount);
-        assertEq(bitcoinOracle.collateralOf(bondRecipient), 0);
-        vm.prank(_solver());
-        bitcoinOracle.withdraw();
+        // The proof sent the bond back to whoever claimed.
         assertEq(collateral.balanceOf(_solver()), collateralAmount);
+        assertEq(collateral.balanceOf(bondRecipient), 0);
         assertEq(collateral.balanceOf(address(bitcoinOracle)), 0);
 
         _assertNotFinalisable(order, user, CLAIM_TIME);
