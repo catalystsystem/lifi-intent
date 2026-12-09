@@ -639,7 +639,9 @@ contract BitcoinOracleExclusiveTest is Test {
 
         // The output can never be claimed, so there is nothing to take.
         MandateOutput memory output = _output(_fullyExclusive(exclusiveFor));
+        vm.recordLogs();
         _verify(orderId, output);
+        _assertNoOutputClaimed();
 
         (bytes32 claimedSolver,,,,,) = bitcoinOracle._claimedOrder(orderId, bitcoinOracle.outputIdentifier(output));
         assertEq(claimedSolver, bytes32(0));
