@@ -128,17 +128,16 @@ contract BitcoinPayoutCompactTest is InputSettlerCompactTestBase, BitcoinPayoutS
         Payment memory payment = _paymentA();
         bytes32 dirtyId = bytes32(uint256(1) << 160 | uint160(user));
         StandardOrder memory order = _order(_output(payment, _context(dirtyId)), 0);
-        bytes32 orderId = _orderId(order);
-        _lock(order);
+        bytes32 orderId = _lockAndClaim(order, dirtyId);
 
         _mine(payment);
         _prove(orderId, order.outputs[0], payment);
-        assertTrue(_isAttested(orderId, order.outputs[0], dirtyId, payment.blockTime));
+        assertTrue(_isAttested(orderId, order.outputs[0], dirtyId, CLAIM_TIME));
 
         vm.expectRevert(_notSolverError(dirtyId, _id(user)));
-        _finalise(order, dirtyId, payment.blockTime, _id(user));
+        _finalise(order, dirtyId, CLAIM_TIME, _id(user));
         vm.expectRevert(abi.encodeWithSignature("NoAllocatorRegistered(uint96)", uint96(1)));
-        _finalise(order, dirtyId, payment.blockTime, dirtyId);
+        _finalise(order, dirtyId, CLAIM_TIME, dirtyId);
         assertEq(_locked(), AMOUNT);
 
         _reclaim(order);
@@ -153,15 +152,14 @@ contract BitcoinPayoutCompactTest is InputSettlerCompactTestBase, BitcoinPayoutS
     function test_proven_order_cannot_be_finalised_at_expiry() external {
         Payment memory payment = _paymentA();
         StandardOrder memory order = _order();
-        bytes32 orderId = _orderId(order);
-        _lock(order);
+        bytes32 orderId = _lockAndClaim(order, user);
         _mine(payment);
         _prove(orderId, order.outputs[0], payment);
         uint256 proven = vm.snapshotState();
 
         vm.warp(EXPIRES);
         vm.expectRevert(abi.encodeWithSignature("Expired(uint256)", EXPIRES));
-        _finalise(order, _id(user), payment.blockTime, _id(user));
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
         assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.None));
         assertEq(_locked(), AMOUNT);
 
@@ -172,7 +170,7 @@ contract BitcoinPayoutCompactTest is InputSettlerCompactTestBase, BitcoinPayoutS
 
         vm.revertToState(proven);
         vm.warp(EXPIRES - 1);
-        _finalise(order, _id(user), payment.blockTime, _id(user));
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
         assertEq(token.balanceOf(user), AMOUNT);
         assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.Claimed));
     }

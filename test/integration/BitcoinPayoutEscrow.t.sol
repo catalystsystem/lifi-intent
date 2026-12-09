@@ -131,10 +131,16 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         assertEq(_locked(), 3 * AMOUNT);
         assertEq(token.balanceOf(solver), 0);
 
+        // The output is claimed once for each order, in windows that all hold the block of the payment.
+        vm.warp(CLAIM_TIME);
+        for (uint256 i; i < orders.length; ++i) {
+            _claim(_orderId(orders[i]), output, _id(user), orders[i].fillDeadline);
+        }
+
         _mine(payment);
         for (uint256 i; i < orders.length; ++i) {
             _prove(_orderId(orders[i]), output, payment);
-            _finalise(orders[i], _id(user), payment.blockTime, _id(user));
+            _finalise(orders[i], _id(user), CLAIM_TIME, _id(user));
             _assertStatus(orders[i], InputSettlerEscrow.OrderStatus.Claimed);
         }
         assertEq(token.balanceOf(user), 3 * AMOUNT);
@@ -148,14 +154,14 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
     function test_proven_order_after_expiry_first_of_finalise_and_refund_wins() external {
         Payment memory payment = _paymentA();
         StandardOrder memory order = _order();
-        _lock(order);
+        _lockAndClaim(order, user);
         _mine(payment);
         _prove(_orderId(order), order.outputs[0], payment);
 
         vm.warp(uint256(EXPIRES) + 1);
         uint256 afterExpiry = vm.snapshotState();
 
-        _finalise(order, _id(user), payment.blockTime, _id(user));
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
         assertEq(token.balanceOf(user), AMOUNT);
         vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
         escrow.refund(order);
@@ -166,7 +172,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         escrow.refund(order);
         assertEq(token.balanceOf(solver), AMOUNT);
         vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
-        _finalise(order, _id(user), payment.blockTime, _id(user));
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
         assertEq(token.balanceOf(user), 0);
     }
 
@@ -174,7 +180,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
     function test_revert_refund_proven_order_before_expiry() external {
         Payment memory payment = _paymentA();
         StandardOrder memory order = _order();
-        _lock(order);
+        _lockAndClaim(order, user);
         _mine(payment);
         _prove(_orderId(order), order.outputs[0], payment);
 
@@ -182,7 +188,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         vm.expectRevert(InputSettlerBase.TimestampNotPassed.selector);
         escrow.refund(order);
 
-        _finalise(order, _id(user), payment.blockTime, _id(user));
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
         assertEq(token.balanceOf(user), AMOUNT);
     }
 }
