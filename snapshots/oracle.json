@@ -1,7 +1,7 @@
 {
   "bitcoinFinaliseDispute": "63284",
   "bitcoinOPVerify": "87733",
-  "bitcoinOutputClaim": "99799",
+  "bitcoinOutputClaim": "100067",
   "bitcoinOutputDispute": "71733",
   "bitcoinVerify": "135429",
   "bitcoinVerifyWithEmbed": "138039",
@@ -10,7 +10,7 @@
   "chainlinkCCIPOracleSubmitFeeToken": "117226",
   "citreaFinaliseDispute": "63284",
   "citreaOPVerify": "87733",
-  "citreaOutputClaim": "99799",
+  "citreaOutputClaim": "100067",
   "citreaOutputDispute": "71733",
   "citreaVerify": "130685",
   "citreaVerifyWithEmbed": "133295",
