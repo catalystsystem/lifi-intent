@@ -16,10 +16,8 @@ interface ICitrea {
 contract CitreaOracle is BitcoinOracle {
     constructor(
         address _citrea,
-        address autoDisputedCollateralTo,
-        address collateralToken,
-        uint64 _collateralMultiplier
-    ) payable BitcoinOracle(_citrea, autoDisputedCollateralTo, collateralToken, _collateralMultiplier) { }
+        address collateralToken
+    ) payable BitcoinOracle(_citrea, collateralToken) { }
 
     function _getLatestBlockHeight() internal view override returns (uint256 currentHeight) {
         return currentHeight = ICitrea(LIGHT_CLIENT).blockNumber();
@@ -29,5 +27,10 @@ contract CitreaOracle is BitcoinOracle {
         uint256 blockNum
     ) internal view override returns (bytes32 blockHash) {
         return blockHash = ICitrea(LIGHT_CLIENT).blockHashes(blockNum);
+    }
+
+    /// @dev Citrea's light client has no depth below which it stops returning hashes.
+    function _provableDepth() internal pure override returns (uint256) {
+        return type(uint256).max;
     }
 }
