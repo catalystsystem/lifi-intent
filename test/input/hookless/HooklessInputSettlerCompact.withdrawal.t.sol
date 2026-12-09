@@ -88,6 +88,26 @@ contract HooklessInputSettlerCompactWithdrawalTest is HooklessInputSettlerCompac
         assertEq(theCompact.balanceOf(recipient, tokenId), 0);
     }
 
+    /// @dev Finalising without naming a destination is held to the same check: only the order owner can be left with
+    /// the resource lock.
+    function test_finalise_to_owner_recipient_cannot_receive_token() external {
+        StandardOrder memory order = _payTokenOrder();
+        uint256 tokenId = order.inputs[0][0];
+        bytes memory signatures = _signatures(order);
+        payToken.setBlocked(recipient, true);
+
+        vm.prank(caller);
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        hookless.finalise(order, signatures, _solveParams(NOW));
+        _assertStatus(order, InputSettlerCompact.OrderStatus.None);
+
+        vm.prank(recipient);
+        hookless.finalise(order, signatures, _solveParams(NOW));
+        assertEq(theCompact.balanceOf(recipient, tokenId), AMOUNT);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
+    }
+
     /// @dev Once the token can be paid again anyone can finalise.
     function test_recipient_can_receive_token_again() external {
         StandardOrder memory order = _payTokenOrder();

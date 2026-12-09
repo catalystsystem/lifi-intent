@@ -20,6 +20,8 @@
   "escrowOpenForMsgSender": "83878",
   "escrowOpenForPermit2": "125509",
   "escrowRefundOnNonFill": "51784",
+  "hooklessCompactFinalise": "159293",
+  "hooklessCompactFinaliseToOwner": "158372",
   "hooklessEscrowFinalise": "80184",
   "hooklessEscrowFinaliseToOwner": "79231",
   "hooklessEscrowOpen": "92823",
@@ -30,6 +32,5 @@
   "minTimestamp1": "483",
   "tronEscrowFinaliseSelfWithFee": "111107",
   "validate2Fills": "9617",
-  "validate2FillsMultipleSolvers": "9617",
-  "hooklessCompactFinalise": "159332"
+  "validate2FillsMultipleSolvers": "9617"
 }

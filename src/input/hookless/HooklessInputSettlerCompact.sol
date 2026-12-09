@@ -22,7 +22,8 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  * Compact has to honour the claim: check the lock, its allocator and the sponsor's authorisation before paying.
  *
  * Differences to InputSettlerCompact:
- * - `finalise` is open to anyone. `destination` has to be the order owner and `call` has to be empty.
+ * - `finalise` is open to anyone. `destination` has to be the order owner and `call` has to be empty. An overload
+ * without `destination` and `call` finalises to the order owner.
  * - If The Compact cannot withdraw an input to an owner without a lock tag, it transfers the resource lock instead.
  * Only the owner can finalise an order that way: for anyone else it reverts.
  * - Anyone can purchase an order without a signature. The purchaser pays the inputs: the solver is paid them less the
@@ -93,6 +94,29 @@ contract HooklessInputSettlerCompact is InputSettlerCompact, PurchaseFee {
         _validateFills(order.fillDeadline, order.inputOracle, order.outputs, orderId, solveParams);
 
         _finalise(order, signatures, orderId, solveParams[0].solver, destination);
+    }
+
+    /**
+     * @notice Finalises a proven order, paying its inputs to the order owner. Anyone can call this function.
+     * @param order StandardOrder signed in conjunction with a Compact to form an order
+     * @param signatures A signature for the sponsor and the allocator. abi.encode(bytes(sponsorSignature),
+     * bytes(allocatorData))
+     * @param solveParams List of solve parameters for when the outputs were filled
+     */
+    function finalise(
+        StandardOrder calldata order,
+        bytes calldata signatures,
+        SolveParams[] calldata solveParams
+    ) external virtual {
+        _validateInputChain(order.originChainId);
+
+        bytes32 orderId = _orderIdentifier(order);
+        bytes32 orderOwner = _purchaseGetOrderOwner(orderId, solveParams);
+        _validateDestination(orderOwner);
+
+        _validateFills(order.fillDeadline, order.inputOracle, order.outputs, orderId, solveParams);
+
+        _finalise(order, signatures, orderId, solveParams[0].solver, orderOwner);
     }
 
     /**

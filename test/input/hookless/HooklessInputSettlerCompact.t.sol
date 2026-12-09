@@ -9,6 +9,7 @@ import { PurchaseFee } from "../../../src/input/hookless/PurchaseFee.sol";
 import { MandateOutput } from "../../../src/input/types/MandateOutputType.sol";
 import { OrderPurchase } from "../../../src/input/types/OrderPurchaseType.sol";
 import { StandardOrder } from "../../../src/input/types/StandardOrderType.sol";
+import { IInputSettlerCompact } from "../../../src/interfaces/IInputSettlerCompact.sol";
 import { LibAddress } from "../../../src/libs/LibAddress.sol";
 import { MockERC20 } from "../../mocks/MockERC20.sol";
 import { Ownable } from "solady/auth/Ownable.sol";
@@ -372,6 +373,61 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         assertEq(token.balanceOf(recipient), AMOUNT);
     }
 
+    // --- Finalise to the order owner --- //
+
+    /// @dev Anyone finalises without naming a destination. The attested solver is paid the underlying token.
+    function test_finalise_to_owner() external {
+        StandardOrder memory order = _order();
+        uint256 tokenId = order.inputs[0][0];
+        bytes32 orderId = hookless.orderIdentifier(order);
+        bytes memory signatures = _signatures(order);
+
+        vm.expectEmit(address(hookless));
+        emit Finalised(orderId, recipientId, recipientId);
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(NOW));
+
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(token.balanceOf(caller), 0);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+        assertEq(theCompact.balanceOf(recipient, tokenId), 0);
+        assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.Claimed));
+    }
+
+    /// @dev A solver identifier with the lock tag of the order's lock is the destination: it is paid the resource lock.
+    function test_finalise_to_owner_solver_with_lock_tag_is_paid_the_resource_lock() external {
+        StandardOrder memory order = _order();
+        uint256 tokenId = order.inputs[0][0];
+        bytes32 tagged = _withLockTag(alwaysOkAllocatorLockTag, recipient);
+        bytes memory signatures = _signatures(order);
+
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(tagged, NOW));
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(theCompact.balanceOf(recipient, tokenId), AMOUNT);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+    }
+
+    function test_finalise_to_owner_revert_solver_address_zero() external {
+        StandardOrder memory order = _order();
+        bytes memory signatures = _signatures(order);
+
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        hookless.finalise(order, signatures, _solveParams(bytes32(uint256(1) << 160), NOW));
+        assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), AMOUNT);
+    }
+
+    function test_finalise_to_owner_revert_twice() external {
+        StandardOrder memory order = _order();
+        bytes memory signatures = _signatures(order);
+        hookless.finalise(order, signatures, _solveParams(NOW));
+
+        vm.expectRevert(InputSettlerCompact.AlreadyClaimed.selector);
+        hookless.finalise(order, signatures, _solveParams(NOW));
+        vm.expectRevert(InputSettlerCompact.AlreadyClaimed.selector);
+        _finalise(order, recipientId);
+    }
+
     // --- Order shape --- //
 
     /// @dev Any number of inputs and outputs, as in InputSettlerCompact. Every input is paid to the order owner.
@@ -524,7 +580,8 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         reentrant.setCall(
             address(hookless),
             abi.encodeCall(
-                hookless.finalise, (order, _signatures(order), _solveParams(nestedSolverId, NOW), nestedSolverId, hex"")
+                IInputSettlerCompact.finalise,
+                (order, _signatures(order), _solveParams(nestedSolverId, NOW), nestedSolverId, hex"")
             )
         );
 
@@ -694,6 +751,23 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
             .purchaseOrder(orderPurchase, order, recipientId, purchaser.toIdentifier(), type(uint256).max, hex"");
     }
 
+    /// @dev A purchased order is finalised to the purchaser.
+    function test_finalise_to_owner_pays_purchaser() external {
+        StandardOrder memory order = _order();
+        bytes32 orderId = hookless.orderIdentifier(order);
+        _purchase(order, recipientId, AMOUNT);
+        bytes memory signatures = _signatures(order);
+
+        vm.expectEmit(address(hookless));
+        emit Finalised(orderId, recipientId, purchaser.toIdentifier());
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(NOW));
+
+        assertEq(token.balanceOf(purchaser), AMOUNT);
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(theCompact.balanceOf(solver, order.inputs[0][0]), 0);
+    }
+
     // --- Purchase fee --- //
 
     function test_purchase_fee_only_owner_with_delay_and_bound() external {
@@ -732,7 +806,8 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         hookToken.setHook(
             address(hookless),
             abi.encodeCall(
-                hookless.finalise, (order, _signatures(order), _solveParams(NOW), purchaser.toIdentifier(), hex"")
+                IInputSettlerCompact.finalise,
+                (order, _signatures(order), _solveParams(NOW), purchaser.toIdentifier(), hex"")
             ),
             beforeTransfer
         );
@@ -758,5 +833,15 @@ contract HooklessInputSettlerCompactTest is HooklessInputSettlerCompactTestBase 
         vm.prank(caller);
         hookless.finalise(order, signatures, _solveParams(NOW), recipientId, hex"");
         vm.snapshotGasLastCall("inputSettler", "hooklessCompactFinalise");
+    }
+
+    /// forge-config: default.isolate = true
+    function test_finalise_to_owner_gas() external {
+        StandardOrder memory order = _order();
+        bytes memory signatures = _signatures(order);
+
+        vm.prank(caller);
+        hookless.finalise(order, signatures, _solveParams(NOW));
+        vm.snapshotGasLastCall("inputSettler", "hooklessCompactFinaliseToOwner");
     }
 }
