@@ -30,12 +30,13 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  *
  * @dev
  * - As anyone can finalise an order, its inputs may be paid out unexpectedly, at any time and by anyone.
- * - Fee-on-transfer tokens are explicitly not supported.
+ * - Fee-on-transfer tokens are not supported.
  * - A purchase pays the solver the purchaser names before anything is proven. The purchaser carries the risk: if the
  * fill is credited to another solver, or the order is never filled or proven, or it is refunded first, the purchaser
  * is not paid.
- * - The owner schedules the purchase fee, as with GovernanceFee, and is paid it. It has no power over any order or its
- * funds. Without an owner, purchases take no fee.
+ * - The purchase fee is set by `owner()`. The name comes from the Ownable pattern, not from owning anything: the
+ * owner holds no part of the contract, its orders or their funds. It can only schedule the fee, bounded by
+ * MAX_PURCHASE_FEE and applied after a delay, and is paid it. Without an owner, purchases take no fee.
  */
 contract HooklessInputSettlerEscrow is InputSettlerEscrow, PurchaseFee {
     using LibAddress for address;
