@@ -35,7 +35,7 @@ contract BitcoinOracleExclusiveTest is Test {
 
     function setUp() public {
         token = new MockERC20("Mock ERC20", "MOCK", 18);
-        btcPrism = new BtcPrism(BLOCK_HEIGHT, BLOCK_HASH, BLOCK_TIME, EXPECTED_TARGET, false);
+        btcPrism = new BtcPrism(BLOCK_HEIGHT, BLOCK_HASH, BLOCK_TIME, BLOCK_BITS, PERIOD_START_TIME, false);
         bitcoinOracle =
             new BitcoinOracle(address(btcPrism), disputedOrderFeeDestination, address(token), uint64(multiplier));
         vm.warp(BLOCK_TIME);

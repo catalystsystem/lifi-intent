@@ -56,7 +56,7 @@ contract BitcoinOracleTest is Test {
 
         token = new MockERC20("Mock ERC20", "MOCK", 18);
 
-        btcPrism = new BtcPrism(BLOCK_HEIGHT, BLOCK_HASH, BLOCK_TIME, EXPECTED_TARGET, false);
+        btcPrism = new BtcPrism(BLOCK_HEIGHT, BLOCK_HASH, BLOCK_TIME, BLOCK_BITS, PERIOD_START_TIME, false);
 
         bitcoinOracle = new BitcoinOracleHarness(
             address(btcPrism), disputedOrderFeeDestination, address(token), uint64(multiplier)
@@ -1671,10 +1671,11 @@ contract BitcoinOracleTest is Test {
         vm.assume(orderId != bytes32(0));
         vm.assume(caller != address(0));
 
+        // We need to wrap to the Bitcoin block. The light client only takes a header timestamped at most two hours
+        // ahead of it.
+        vm.warp(BLOCK_TIME);
         IBtcPrism(bitcoinOracle.LIGHT_CLIENT()).submit(NEXT_BLOCK_HEIGHT, NEXT_BLOCK_HEADER);
 
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
         bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
         MandateOutput memory output = MandateOutput({
             oracle: bytes32(uint256(uint160(address(this)))),
@@ -1723,9 +1724,10 @@ contract BitcoinOracleTest is Test {
         vm.assume(orderId != bytes32(0));
         vm.assume(caller != address(0));
 
+        // The light client only takes a header timestamped at most two hours ahead of the clock.
+        vm.warp(BLOCK_TIME);
         IBtcPrism(bitcoinOracle.LIGHT_CLIENT()).submit(NEXT_BLOCK_HEIGHT, NEXT_BLOCK_HEADER);
 
-        // We need to wrap to the Bitcoin block.
         vm.warp(BLOCK_TIME + 1 days + 1);
 
         bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
@@ -1770,10 +1772,11 @@ contract BitcoinOracleTest is Test {
         vm.assume(orderId != bytes32(0));
         vm.assume(caller != address(0));
 
+        // We need to wrap to the Bitcoin block. The light client only takes a header timestamped at most two hours
+        // ahead of it.
+        vm.warp(BLOCK_TIME);
         IBtcPrism(bitcoinOracle.LIGHT_CLIENT()).submit(NEXT_BLOCK_HEIGHT, NEXT_BLOCK_HEADER);
 
-        // We need to wrap to the Bitcoin block.
-        vm.warp(BLOCK_TIME);
         bytes32 bitcoinOracleBytes32 = bytes32(uint256(uint160(address(bitcoinOracle))));
         MandateOutput memory output = MandateOutput({
             oracle: bitcoinOracleBytes32,
