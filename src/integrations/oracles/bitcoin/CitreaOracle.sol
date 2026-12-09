@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import { BitcoinOracle } from "./BitcoinOracle.sol";
+import { Endian } from "./external/Endian.sol";
 
 interface ICitrea {
     function blockNumber() external view returns (uint256);
@@ -12,22 +13,25 @@ interface ICitrea {
 
 /**
  * @dev Bitcoin oracle using the Citrea ABI.
+ *
+ * Citrea's light client differs from Prism in 2 ways, read from its mainnet deployment:
+ * - blockNumber is the height the next block will be stored at. The head is 1 below it.
+ * - blockHashes holds hashes as Bitcoin computes them. Prism and the proofs use the reversed form that is displayed.
+ * Only Citrea itself writes to the light client: nobody else can provide a header that is missing.
  */
 contract CitreaOracle is BitcoinOracle {
     constructor(
         address _citrea,
-        address autoDisputedCollateralTo,
-        address collateralToken,
-        uint64 _collateralMultiplier
-    ) payable BitcoinOracle(_citrea, autoDisputedCollateralTo, collateralToken, _collateralMultiplier) { }
+        address collateralToken
+    ) payable BitcoinOracle(_citrea, collateralToken) { }
 
     function _getLatestBlockHeight() internal view override returns (uint256 currentHeight) {
-        return currentHeight = ICitrea(LIGHT_CLIENT).blockNumber();
+        return currentHeight = ICitrea(LIGHT_CLIENT).blockNumber() - 1;
     }
 
     function _getBlockHash(
         uint256 blockNum
     ) internal view override returns (bytes32 blockHash) {
-        return blockHash = ICitrea(LIGHT_CLIENT).blockHashes(blockNum);
+        return blockHash = bytes32(Endian.reverse256(uint256(ICitrea(LIGHT_CLIENT).blockHashes(blockNum))));
     }
 }

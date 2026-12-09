@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import { Endian } from "./external/Endian.sol";
 import { IBtcPrism } from "./external/interfaces/IBtcPrism.sol";
 import { NoBlock, TooFewConfirmations } from "./external/interfaces/IBtcTxVerifier.sol";
 import { BtcProof, BtcTxProof, ScriptMismatch } from "./external/library/BtcProof.sol";
-import { AddressType, BitcoinAddress, BtcScript } from "./external/library/BtcScript.sol";
+import { AddressType, BtcScript } from "./external/library/BtcScript.sol";
 
 import { IERC20 } from "openzeppelin/token/ERC20/IERC20.sol";
 import { SafeERC20 } from "openzeppelin/token/ERC20/utils/SafeERC20.sol";
+import { SafeCast } from "openzeppelin/utils/math/SafeCast.sol";
 
 import { AssemblyLib } from "../../../libs/AssemblyLib.sol";
 import { LibAddress } from "../../../libs/LibAddress.sol";
@@ -16,7 +16,6 @@ import { MandateOutput, MandateOutputEncodingLib } from "../../../libs/MandateOu
 import { OutputVerificationLib } from "../../../libs/OutputVerificationLib.sol";
 
 import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
-import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
 
 /**
  * @dev Bitcoin oracle can operate in 2 modes:
@@ -32,36 +31,56 @@ import { FulfilmentLib } from "../../../output/simple/FulfilmentLib.sol";
  * encoded in the token as the right most byte. Another byte of the token is used to set confirmations as a uint8.
  * The result is the token is: 30B: BITCOIN_AS_TOKEN | 1B: Confirmations | 1B: Address type.
  *
- * A Bitcoin payment does not say who made it. Who a proven payment is credited to is set by the output's context:
- * - Open outputs (empty, 0x00 or 0xB0 | multiplier (8)): the solver registered through claim. The output has to be
- *   claimed before it is paid.
- * - Exclusive outputs: the exclusiveFor of the context, without a claim. They are either exclusive for good
- *   (0xef | exclusiveFor (32)) or until a start time (0xe0 | exclusiveFor (32) | startTime (4), the exclusive limit
- *   order of FulfilmentLib). A payment whose fill timestamp is before startTime is credited to exclusiveFor. From
- *   startTime the output is an open output: it can be claimed, and a payment is credited to the claimed solver.
- * Any other context is rejected. Auction contexts are not supported: a payment has to be of exactly output.amount.
+ * A Bitcoin payment does not say who made it or which order it fills. An output therefore has to be claimed before it
+ * is paid. The claim records the solver, the time and the height of the light client. Only a payment in the window of
+ * blocks above that height can be proven, also a block that was mined and had not reached the light client at the
+ * claim. The proof attests the fill with the time of the claim. An output is claimed once: a claim cannot be given
+ * up and the output cannot be claimed again.
  *
- * The fill timestamp of an exclusive output is the timestamp of the Bitcoin block that includes the payment. Bitcoin
- * block timestamps are loose: they may be up to 2 hours ahead of real time and only have to be later than the median
- * of the previous 11 blocks. BtcPrism enforces the first rule against this chain's clock. It does not check the second:
- * that rests on the Bitcoin chain it follows being valid. Around the startTime of a 0xe0 output a payment can therefore
- * land on either side:
- * - exclusiveFor has to pay early enough for the payment to be included in a block timestamped before startTime. A
- *   later payment is credited to whoever holds the claim.
- * - A solver that claims after startTime has to wait for the median time past of Bitcoin to reach startTime before
- *   paying. An earlier payment may be included in a block timestamped before startTime and credited to exclusiveFor.
- * startTime of a 0xe0 output is meant to be far in the future: far enough that a payment of exclusiveFor is mined,
- * confirmed and proven before it with high probability and a wide margin. The open phase is a fallback.
- * Proving a fill of exclusiveFor takes the claim of a 0xe0 output if it is free, so that the output cannot be claimed
- * once it is proven filled; this emits OutputClaimed with exclusiveFor as the solver. A claim made before that proof
- * stands: both fills can then be attested, as 2 payments of an open output by its claimed solver can, and whoever
- * relies on the attestations settles the first it is given.
+ * The context of an output is one of 3, each of 1 exact length. Integers are big-endian.
+ * - Open outputs: 0xB0 | window (1) | bondRecipient (32) | multiplier (8). Anyone can claim for any solver.
+ * - Exclusive outputs: 0xBE | window (1) | bondRecipient (32) | multiplier (8) | exclusiveFor (32) | startTime (4).
+ *   Before startTime only a claim that names exclusiveFor as the solver is accepted, from any caller. A startTime of
+ *   0xffffffff makes the output exclusive for good.
+ * - Unclosable outputs: 0xBF | window (1) | exclusiveFor (32). Only a claim that names exclusiveFor as the solver is
+ *   accepted, at any time and from any caller. The claim takes no bond and is never closed: the output is proven or
+ *   stays claimed, and whoever relies on a non-fill of it waits for the order to expire. It is for an output paid by
+ *   a party that cannot prove the payment itself, as a user with a Bitcoin wallet: a proof is not cut off by a
+ *   non-fill, and can be given for as long as the light client serves the block of the payment. Anyone can make the
+ *   claim for the cost of gas, also if no payment follows.
+ * Any other context is rejected, the empty context included. Auction contexts are not supported: a payment has to be
+ * of exactly output.amount.
+ * - window is the number of Bitcoin blocks after the height of the claim in which the payment has to be. 1 to 255.
+ * - multiplier * output.amount of COLLATERAL_TOKEN is the bond the caller of claim provides. 0 is no bond: anyone can
+ *   then claim the output for the cost of gas and leave it unpaid. Only a payment proven for the solver of that
+ *   claim fills the output from then on.
+ * - bondRecipient receives the bond of a claim that is not proven. It is an address of this chain as an identifier,
+ *   and has to be able to receive COLLATERAL_TOKEN. A bond sent to this contract stays here.
  *
- * The exclusive path has no optimistic route. A payment has to reach its confirmations and be proven within
- * CAN_VALIDATE_OUTPUTS_FOR of its block's timestamp, or it can never be proven.
+ * A claimed output ends in 1 of 2 ways:
+ * - Filled: verify proved a payment in the window. The bond is returned to whoever claimed.
+ * - Closed: attestNotFilled found no proof once the light client was TIMEOUT_MIN_BLOCKS, or the confirmations of the
+ *   output + TIMEOUT_CONFIRMATION_MARGIN if that is more, past the window. The bond goes to bondRecipient, however
+ *   long after the window the claim is closed. A claim on an unclosable output never ends this way.
  *
- * Nothing ties a payment to an order: any payment of output.amount to the output's script proves every output that
- * names them, for as long as the payment can be validated. A Bitcoin address has to be used for 1 order only.
+ * attestNotFilled attests that an output was not filled by a deadline, in the form the output settlers use. The
+ * deadline is named by the caller: whoever relies on the attestation has to rebuild it from the deadline of the
+ * order. It is attested for an output without a claim, for an output claimed after the deadline and for a closed
+ * output. For 1 deadline, a fill at or before it and a non-fill are never both attested.
+ *
+ * No block timestamp is read. Which payment counts is decided by heights of the light client only, and the time of a
+ * fill is the time of this chain at the claim.
+ *
+ * Nothing ties a payment to an order: any payment of output.amount to the output's script in the window proves every
+ * output that names them and is claimed. A Bitcoin address has to be used for 1 order only.
+ *
+ * COLLATERAL_TOKEN has to transfer exactly the amount asked for and must not change balances on its own.
+ *
+ * A bond is sent by the call that settles it: verify sends it to whoever claimed and attestNotFilled sends it when it
+ * closes a claim. Nothing is sent, and the token is not called, for a bond of 0. If the token refuses to pay the
+ * receiver of a bond that is not 0, as a token that can freeze accounts does, the call reverts: a fill cannot be
+ * proven while whoever claimed cannot be paid, and a claim cannot be closed while the receiver of its bond cannot. A
+ * solver should pay only for a claim made by an account it trusts to stay payable, as its own.
  *
  * 0xB17C012
  */
@@ -69,18 +88,27 @@ contract BitcoinOracle is BaseInputOracle {
     using LibAddress for address;
 
     error AlreadyClaimed(bytes32 claimer);
-    error AlreadyDisputed(address disputer);
+    /// @dev The output has been proven filled.
+    error AlreadyFilled();
     error BadAmount();
     error BadTokenFormat();
-    error BlockhashMismatch(bytes32 actual, bytes32 proposed);
-    error Disputed();
-    /// @dev The output is exclusive: it cannot be claimed yet, or its fill has to be timestamped by its own block.
+    /// @dev The bond did not arrive in full.
+    error CollateralNotReceived();
+    /// @dev Before its start time an exclusive output can only be claimed for exclusiveFor.
     error ExclusiveTo(bytes32 exclusiveFor);
-    error NotImplemented();
+    /// @dev The fill deadline named by the caller has passed.
+    error FillDeadline();
+    /// @dev The fill deadline named by the caller has not passed.
+    error FillDeadlineNotPassed();
     error NotClaimed();
-    error NotDisputed();
+    /// @dev The output is unclosable: its claim is proven or stays claimed.
+    error NotClosable();
+    /// @dev The claim of the output was closed without a proof.
+    error OutputClosed();
+    /// @dev The payment is not in the window blocks after the height of the claim.
+    error OutsideWindow(uint256 claimHeight, uint256 window, uint256 blockNum);
     error TooEarly();
-    error TooLate();
+    error UnsupportedContext();
     error ZeroValue();
 
     event OutputFilled(
@@ -88,29 +116,27 @@ contract BitcoinOracle is BaseInputOracle {
     );
     event OutputVerified(bytes32 verificationContext);
 
-    /**
-     * @notice A solver was written to the claim of an output. Emitted in 2 cases:
-     * - claim: a claimant posted collateral for solver. The claim can be disputed and optimistically verified.
-     * - A proof of an exclusive fill of a 0xe0 output took its free claim for exclusiveFor. Nobody posted collateral:
-     *   the claim only stops the output from being claimed again, and cannot be disputed or optimistically verified.
-     * The claimant of _claimedOrder is set in the first case only.
-     */
     event OutputClaimed(bytes32 indexed orderId, bytes32 outputId, bytes32 solver);
-    event OutputDisputed(bytes32 indexed orderId, bytes32 outputId);
-    event OutputOptimisticallyVerified(bytes32 indexed orderId, bytes32 outputId);
-    event OutputDisputeFinalised(bytes32 indexed orderId, bytes32 outputId);
+    /// @dev Same event as the output settlers emit, for oracles that read events. fillDeadline is named by the
+    /// caller and has to be validated against the order.
+    event OutputNotFilled(bytes32 indexed orderId, MandateOutput output, uint32 fillDeadline);
 
-    // Is 3 storage slots.
+    enum Status {
+        None,
+        Claimed,
+        Filled,
+        Closed
+    }
+
+    // Is 2 storage slots.
     struct ClaimedOrder {
         bytes32 solver;
-        uint32 claimTimestamp;
-        uint64 multiplier;
         address claimant;
-        address disputer;
-        /// @notice For a claim to be paid to the claimant, the input has to be included before this timestamp.
-        /// For disputers, note that it is possible to set the inclusion timestamp to 1 block prior.
-        /// @dev Is the maximum of (block.timestamp and claimTimestamp + MIN_TIME_FOR_INCLUSION)
-        uint32 disputeTimestamp;
+        /// @dev Time of this chain at the claim. Is the time of the fill.
+        uint32 claimTimestamp;
+        /// @dev Height of the light client at the claim. Only payments above it can be proven.
+        uint32 claimHeight;
+        Status status;
     }
 
     mapping(bytes32 orderId => mapping(bytes32 outputId => ClaimedOrder)) public _claimedOrder;
@@ -120,77 +146,30 @@ contract BitcoinOracle is BaseInputOracle {
     /// This also standardizes support for other light clients coins (Lightcoin 0x1C?)
     bytes30 constant BITCOIN_AS_TOKEN = 0x000000000000000000000000BC0000000000000000000000000000000000;
 
-    /// @dev Context of an open output that sets the collateral multiplier of its claim: 0xB0 | multiplier (8).
-    bytes1 constant MULTIPLIER_ORDER = 0xB0;
-    /// @dev Context of an output that is exclusive for good: 0xef | exclusiveFor (32).
-    bytes1 constant FULLY_EXCLUSIVE_ORDER = 0xef;
+    /// @dev Context of an open output: 0xB0 | window (1) | bondRecipient (32) | multiplier (8).
+    bytes1 constant OPEN_OUTPUT = 0xB0;
+    uint256 constant OPEN_OUTPUT_LENGTH = 42;
+    /// @dev Context of an exclusive output: the open context | exclusiveFor (32) | startTime (4).
+    bytes1 constant EXCLUSIVE_OUTPUT = 0xBE;
+    uint256 constant EXCLUSIVE_OUTPUT_LENGTH = 78;
+    /// @dev Context of an unclosable output: 0xBF | window (1) | exclusiveFor (32). It has no bond.
+    bytes1 constant UNCLOSABLE_OUTPUT = 0xBF;
+    uint256 constant UNCLOSABLE_OUTPUT_LENGTH = 34;
+
+    /// @notice A claim can be closed once the light client is this many blocks past the window, or the confirmations
+    /// of the output + TIMEOUT_CONFIRMATION_MARGIN if that is more.
+    uint256 public constant TIMEOUT_MIN_BLOCKS = 8;
+    uint256 public constant TIMEOUT_CONFIRMATION_MARGIN = 3;
 
     address public immutable LIGHT_CLIENT;
-
-    /// @notice The purpose of the dispute fee is to make sure that 1 person can't claim and dispute the transaction at
-    /// no risk.
-    address public immutable DISPUTED_ORDER_FEE_DESTINATION;
-    uint256 public constant DISPUTED_ORDER_FEE_FRACTION = 3;
-
-    /// @notice Require that the challenger provides X times the collateral of the claimant.
-    uint256 public constant CHALLENGER_COLLATERAL_FACTOR = 2;
     IERC20 public immutable COLLATERAL_TOKEN;
-    uint64 public immutable DEFAULT_COLLATERAL_MULTIPLIER;
-    uint32 constant DISPUTE_PERIOD = FOUR_CONFIRMATIONS;
-    uint32 constant MIN_TIME_FOR_INCLUSION = TWO_CONFIRMATIONS;
-    uint32 constant CAN_VALIDATE_OUTPUTS_FOR = 1 days;
-
-    /// @dev Solvers have an additional LEAD_TIME to fill orders.
-    uint32 constant LEAD_TIME = 7 minutes;
-
-    /// @notice Bitcoin blocks arrive exponentially distributed. The arrival times of n block will be n identically
-    /// distributed exponentially random variables with rate 1/10. The sum of the these random variables are distributed
-    /// gamma(n, 1/10). The 99,9% quantile of the distribution can be found in R as qgamma(0.999, n, 1/10)
-    uint32 constant ONE_CONFIRMATION = 69 minutes;
-    uint32 constant TWO_CONFIRMATIONS = 93 minutes;
-    uint32 constant THREE_CONFIRMATIONS = 112 minutes;
-    uint32 constant FOUR_CONFIRMATIONS = 131 minutes;
-    uint32 constant FIVE_CONFIRMATIONS = 148 minutes;
-    uint32 constant SIX_CONFIRMATIONS = 165 minutes;
-    uint32 constant SEVEN_CONFIRMATIONS = 181 minutes;
-    uint32 constant TIME_PER_ADDITIONAL_CONFIRMATION = 15 minutes;
-
-    /**
-     * @notice Returns the number of seconds required to reach confirmation with 99.9%
-     * certainty.
-     * @dev confirmations == 0 returns 119 minutes.
-     * @param confirmations Current block height - inclusion block height + 1.
-     * @return Expected time to reach the confirmation with 99,9% certainty.
-     */
-    function _getProofPeriod(
-        uint256 confirmations
-    ) internal pure returns (uint256) {
-        unchecked {
-            uint256 gammaDistribution = confirmations <= 3
-                ? (confirmations == 1
-                        ? ONE_CONFIRMATION
-                        : (confirmations == 2 ? TWO_CONFIRMATIONS : THREE_CONFIRMATIONS))
-                : (confirmations < 8
-                        ? (confirmations == 4
-                                ? FOUR_CONFIRMATIONS
-                                : (confirmations == 5
-                                        ? FIVE_CONFIRMATIONS
-                                        : (confirmations == 6 ? SIX_CONFIRMATIONS : SEVEN_CONFIRMATIONS)))
-                        : 181 minutes + (confirmations - 7) * TIME_PER_ADDITIONAL_CONFIRMATION);
-            return gammaDistribution + LEAD_TIME;
-        }
-    }
 
     constructor(
         address _lightClient,
-        address disputedOrderFeeDestination,
-        address collateralToken,
-        uint64 collateralMultiplier
+        address collateralToken
     ) payable {
         LIGHT_CLIENT = _lightClient;
-        DISPUTED_ORDER_FEE_DESTINATION = disputedOrderFeeDestination;
         COLLATERAL_TOKEN = IERC20(collateralToken);
-        DEFAULT_COLLATERAL_MULTIPLIER = collateralMultiplier;
     }
 
     //--- Light Client Helpers ---//
@@ -236,82 +215,65 @@ contract BitcoinOracle is BaseInputOracle {
 
     /**
      * @notice Decodes the context of an output. Reverts unless the context is one of:
-     * - Empty or 0x00: open output with the default collateral multiplier.
-     * - 0xB0 | multiplier (8): open output. A multiplier of 0 is the default collateral multiplier.
-     * - 0xe0 | exclusiveFor (32) | startTime (4): exclusive to exclusiveFor until startTime, open from then on.
-     * - 0xef | exclusiveFor (32): exclusive to exclusiveFor for good.
+     * - 0xB0 | window (1) | bondRecipient (32) | multiplier (8): open output.
+     * - 0xBE | window (1) | bondRecipient (32) | multiplier (8) | exclusiveFor (32) | startTime (4): before startTime
+     *   the output can only be claimed for exclusiveFor.
+     * - 0xBF | window (1) | exclusiveFor (32): the output can only be claimed for exclusiveFor, has no bond and its
+     *   claim is not closed.
      * @param context Output context to be decoded.
-     * @return multiplier Collateral multiplier of a claim on the output.
-     * @return exclusiveFor Identifier credited without a claim for fills before exclusiveUntil. 0 for open outputs.
-     * @return exclusiveUntil Timestamp from which the output is open. 0 for open outputs and type(uint256).max for
-     * outputs that never open.
+     * @return window Number of blocks after the height of the claim in which the payment has to be. Not 0.
+     * @return bondRecipient Receiver of the bond of a claim that is not proven. Not 0 if multiplier is not 0.
+     * @return multiplier Collateral multiplier of a claim on the output. 0 is no bond.
+     * @return exclusiveFor Only solver a claim can name before exclusiveUntil. 0 for open outputs.
+     * @return exclusiveUntil Timestamp from which any solver can be named. 0 for open outputs and type(uint256).max
+     * for outputs that never open.
      */
     function _readContext(
         bytes calldata context
-    ) internal view returns (uint256 multiplier, bytes32 exclusiveFor, uint256 exclusiveUntil) {
-        multiplier = DEFAULT_COLLATERAL_MULTIPLIER;
+    )
+        internal
+        pure
+        returns (
+            uint256 window,
+            bytes32 bondRecipient,
+            uint256 multiplier,
+            bytes32 exclusiveFor,
+            uint256 exclusiveUntil
+        )
+    {
         uint256 contextLength = context.length;
-        if (contextLength == 0) return (multiplier, bytes32(0), 0);
+        if (contextLength == 0) revert UnsupportedContext();
 
-        bytes1 orderType = FulfilmentLib.orderType(context);
-        if (orderType == FulfilmentLib.LIMIT_ORDER) {
-            if (contextLength != 1) revert FulfilmentLib.InvalidContextDataLength();
-        } else if (orderType == MULTIPLIER_ORDER) {
-            if (contextLength != 9) revert FulfilmentLib.InvalidContextDataLength();
-            uint256 contextMultiplier = uint64(bytes8(context[1:9]));
-            if (contextMultiplier != 0) multiplier = contextMultiplier;
-        } else if (orderType == FulfilmentLib.EXCLUSIVE_LIMIT_ORDER) {
-            if (contextLength != 37) revert FulfilmentLib.InvalidContextDataLength();
-            uint32 startTime;
-            (exclusiveFor, startTime) = FulfilmentLib.getExclusiveLimitOrderData(context);
+        bytes1 outputType = context[0];
+        if (outputType == OPEN_OUTPUT) {
+            if (contextLength != OPEN_OUTPUT_LENGTH) revert UnsupportedContext();
+        } else if (outputType == EXCLUSIVE_OUTPUT) {
+            if (contextLength != EXCLUSIVE_OUTPUT_LENGTH) revert UnsupportedContext();
+            exclusiveFor = bytes32(context[42:74]);
             if (exclusiveFor == bytes32(0)) revert ZeroValue();
-            exclusiveUntil = startTime;
-        } else if (orderType == FULLY_EXCLUSIVE_ORDER) {
-            if (contextLength != 33) revert FulfilmentLib.InvalidContextDataLength();
-            exclusiveFor = bytes32(context[1:33]);
+            uint32 startTime = uint32(bytes4(context[74:78]));
+            exclusiveUntil = startTime == type(uint32).max ? type(uint256).max : startTime;
+        } else if (outputType == UNCLOSABLE_OUTPUT) {
+            if (contextLength != UNCLOSABLE_OUTPUT_LENGTH) revert UnsupportedContext();
+            exclusiveFor = bytes32(context[2:34]);
             if (exclusiveFor == bytes32(0)) revert ZeroValue();
             exclusiveUntil = type(uint256).max;
         } else {
-            revert NotImplemented();
+            revert UnsupportedContext();
         }
+
+        window = uint8(context[1]);
+        if (window == 0) revert ZeroValue();
+        // An unclosable output has no bond.
+        if (outputType == UNCLOSABLE_OUTPUT) return (window, bytes32(0), 0, exclusiveFor, exclusiveUntil);
+        bondRecipient = bytes32(context[2:34]);
+        multiplier = uint64(bytes8(context[34:42]));
+        // The bond is sent to an address of this chain.
+        LibAddress.validatedCleanAddress(uint256(bondRecipient));
+        if (multiplier != 0 && bondRecipient == bytes32(0)) revert ZeroValue();
     }
 
     //--- Bitcoin Helpers ---//
-
-    /**
-     * @notice Slices the timestamp from a Bitcoin block header.
-     * @dev Before calling this function, make sure the header is 80 bytes.
-     * @param blockHeader 80 bytes Bitcoin block header.
-     * @return timestamp Timestamp contained within the block header. Notice that Bitcoin block headers has fairly loose
-     * timestamp rules.
-     */
-    function _getTimestampOfBlock(
-        bytes calldata blockHeader
-    ) internal pure returns (uint32 timestamp) {
-        return timestamp = Endian.reverse32(uint32(bytes4(blockHeader[68:68 + 4])));
-    }
-
-    /**
-     * @notice Slices the timestamp from a previous Bitcoin block header and verifies the previous block header hash is
-     * contained in the header of the current one.
-     * @dev This function does not verify the length of the block headers. It instead relies on previousBlockHeader not
-     * hashing to the proper hash if not 80 bytes.
-     * @param previousBlockHeader 80 bytes Bitcoin block header.
-     * @param currentBlockHeader 80 bytes Bitcoin block header containing the hash of previousBlockHeader.
-     * @return timestamp Timestamp contained within the previous block header. Notice that Bitcoin block headers has
-     * fairly loose timestamp rules.
-     */
-    function _getTimestampOfPreviousBlock(
-        bytes calldata previousBlockHeader,
-        bytes calldata currentBlockHeader
-    ) internal pure returns (uint32 timestamp) {
-        bytes32 proposedPreviousBlockHash = BtcProof.getBlockHash(previousBlockHeader);
-        bytes32 actualPreviousBlockHash = bytes32(Endian.reverse256(uint256(bytes32(currentBlockHeader[4:36]))));
-        if (actualPreviousBlockHash != proposedPreviousBlockHash) {
-            revert BlockhashMismatch(actualPreviousBlockHash, proposedPreviousBlockHash);
-        }
-        return _getTimestampOfBlock(previousBlockHeader);
-    }
 
     /**
      * @notice Returns the associated Bitcoin script given an order token (address type) & destination (script hash).
@@ -442,26 +404,15 @@ contract BitcoinOracle is BaseInputOracle {
     }
 
     /**
-     * @notice Verifies an output to have been paid on Bitcoin.
-     * @dev A fill timestamped before the end of the output's exclusivity is credited to exclusiveFor. No claim is
-     * resolved. Every other fill is credited to the claimed solver.
-     * @param orderId Input chain order identifier.
-     * @param output Output to prove has been filled.
-     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
-     * @param inclusionProof Context required to validate an output has been filled.
-     * @param txOutIndex Index of the txo that fills the output.
-     * @param timestamp Timestamp of fill. Not authenticated.
+     * @notice Verifies that a Bitcoin transaction pays an output: exactly output.amount to its script, with its
+     * confirmations and, if it has callbackData, followed by the data output.
      */
-    function _verify(
-        bytes32 orderId,
+    function _validatePayment(
         MandateOutput calldata output,
         uint256 blockNum,
         BtcTxProof calldata inclusionProof,
-        uint256 txOutIndex,
-        uint32 timestamp
-    ) internal {
-        if (timestamp + CAN_VALIDATE_OUTPUTS_FOR < uint32(block.timestamp)) revert TooLate();
-
+        uint256 txOutIndex
+    ) internal view {
         bytes32 token = output.token;
         uint256 sats = _validateUnderlyingPayment(
             _getNumConfirmations(token),
@@ -472,327 +423,188 @@ contract BitcoinOracle is BaseInputOracle {
             output.callbackData
         );
         if (sats != output.amount) revert BadAmount(); // Exact amount is checked to protect against "double spends".
-
-        (, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
-        bytes32 solver;
-        if (timestamp < exclusiveUntil) {
-            // The claim of an open output validates its order and output. Nothing has validated them here. If the
-            // output has opened and been claimed since the fill, that claim is left as it is.
-            if (orderId == bytes32(0)) revert ZeroValue();
-            OutputVerificationLib._isThisChain(output.chainId);
-            OutputVerificationLib._isThisOutputSettler(output.settler);
-            solver = exclusiveFor;
-            if (exclusiveUntil != type(uint256).max) {
-                // A 0xe0 output is meant to have its startTime FAR in the future: far enough that any payment
-                // exclusiveFor issues is mined in a block timestamped before startTime, confirmed and proven here
-                // before startTime, with high probability and a wide margin on top. A proof that lands after
-                // startTime leaves a claim made in between standing. The open phase is a fallback, not a race.
-                // The output opens at exclusiveUntil. Take its claim, if nobody has, so that it cannot be claimed
-                // after it has been proven filled. No collateral is tied to a claim without a claimant.
-                bytes32 outputId = _outputIdentifier(output);
-                ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
-                if (claimedOrder.solver == bytes32(0)) {
-                    claimedOrder.solver = exclusiveFor;
-                    emit OutputClaimed(orderId, outputId, exclusiveFor);
-                }
-            }
-        } else {
-            solver = _resolveClaimed(timestamp, orderId, output);
-        }
-
-        bytes32 fillDescriptionHash =
-            MandateOutputEncodingLib.hashFillDescription(solver, orderId, uint32(timestamp), output);
-        _attestations[block.chainid][output.oracle][address(this).toIdentifier()][fillDescriptionHash] = true;
-
-        emit OutputFilled(orderId, solver, uint32(timestamp), output, output.amount);
-        emit OutputVerified(inclusionProof.txId);
     }
 
-    /**
-     * @notice Wrapper around _verify that attached a timestamp to the verification context.
-     * @param orderId Input chain order identifier.
-     * @param output Output to prove has been filled.
-     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
-     * @param inclusionProof Context required to validate an output has been filled.
-     * @param txOutIndex Index of the output in the transaction being proved.
-     */
-    function _verifyAttachTimestamp(
-        bytes32 orderId,
-        MandateOutput calldata output,
-        uint256 blockNum,
-        BtcTxProof calldata inclusionProof,
-        uint256 txOutIndex
-    ) internal {
-        // _validateUnderlyingPayment checks if inclusionProof.blockHeader == 80.
-        uint32 timestamp = _getTimestampOfBlock(inclusionProof.blockHeader);
-        _verify(orderId, output, blockNum, inclusionProof, txOutIndex, timestamp);
-    }
-
-    /**
-     * @notice Function overload of _verify but allows specifying an older block.
-     * @param orderId Input chain order identifier.
-     * @param output Output to prove has been filled.
-     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
-     * @param inclusionProof Context required to validate an output has been filled.
-     * @param txOutIndex Index of the output in the transaction being proved.
-     * @param previousBlockHeader Header of the block before blockNum. Timestamp will be collected from this header.
-     */
-    function _verifyAttachTimestamp(
-        bytes32 orderId,
-        MandateOutput calldata output,
-        uint256 blockNum,
-        BtcTxProof calldata inclusionProof,
-        uint256 txOutIndex,
-        bytes calldata previousBlockHeader
-    ) internal {
-        // _validateUnderlyingPayment checks if inclusionProof.blockHeader == 80.
-        uint32 timestamp = _getTimestampOfPreviousBlock(previousBlockHeader, inclusionProof.blockHeader);
-        _verify(orderId, output, blockNum, inclusionProof, txOutIndex, timestamp);
-    }
-
-    /**
-     * @notice Validate an output has been included in a block with appropriate confirmation.
-     * @param orderId Input chain order identifier.
-     * @param output Output to prove has been filled.
-     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
-     * @param inclusionProof Context required to validate an output has been filled.
-     * @param txOutIndex Index of the output in the transaction being proved.
-     */
-    function verify(
-        bytes32 orderId,
-        MandateOutput calldata output,
-        uint256 blockNum,
-        BtcTxProof calldata inclusionProof,
-        uint256 txOutIndex
-    ) external {
-        _verifyAttachTimestamp(orderId, output, blockNum, inclusionProof, txOutIndex);
-    }
-
-    /**
-     * @notice Validate an output has been included in a block with appropriate confirmation using a timestamp from a
-     * older block.
-     * @dev This function technically extends the verification of outputs 1 block (~10 minutes)
-     * into the past beyond what _validateTimestamp would ordinary allow.
-     * The purpose is to protect against slow block mining. Even if it took days to mine 1 block for a transaction,
-     * it would still be possible to include the proof with a valid time. (assuming the oracle period isn't over yet).
-     * An exclusive output can only be verified through this function if both blocks are timestamped after the end
-     * of its exclusivity: whoever submitted the proof could otherwise choose on which side of it a payment falls.
-     * @param orderId Input chain order identifier.
-     * @param output Output to prove has been filled.
-     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
-     * @param inclusionProof Context required to validate an output has been filled.
-     * @param txOutIndex Index of the output in the transaction being proved.
-     * @param previousBlockHeader Header of the block before blockNum. Timestamp will be collected from this header.
-     */
-    function verify(
-        bytes32 orderId,
-        MandateOutput calldata output,
-        uint256 blockNum,
-        BtcTxProof calldata inclusionProof,
-        uint256 txOutIndex,
-        bytes calldata previousBlockHeader
-    ) external {
-        (, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
-        if (exclusiveUntil != 0) {
-            // Neither header is authenticated yet: a header that is not the one it claims to be fails below.
-            if (
-                _getTimestampOfBlock(previousBlockHeader) < exclusiveUntil
-                    || _getTimestampOfBlock(inclusionProof.blockHeader) < exclusiveUntil
-            ) revert ExclusiveTo(exclusiveFor);
-        }
-        _verifyAttachTimestamp(orderId, output, blockNum, inclusionProof, txOutIndex, previousBlockHeader);
-    }
-
-    // --- Optimistic Resolution and Order-Preclaiming --- //
+    // --- Claim --- //
     // For Bitcoin, it is required that outputs are claimed before they are delivered.
-    // This is because it is impossible to block duplicate deliveries on Bitcoin in the same way
-    // that is possible with EVM. (Actually, not true. It is just much more expensive – any-spend anchors).
+    // A payment names neither the solver nor the order: the claim says who is credited and from which height a
+    // payment counts.
 
     /**
-     * @notice Returns the solver associated with the claim.
-     * @dev Allows reentry calls. Does not honor the check effect pattern globally.
-     * @param fillTimestamp Timestamp of fill. Not authenticated.
-     * @param orderId Input chain order identifier.
-     * @param output Output to prove has been filled.
-     * @return solver The identifier for the solver that filled claimed the roder.
-     */
-    function _resolveClaimed(
-        uint32 fillTimestamp,
-        bytes32 orderId,
-        MandateOutput calldata output
-    ) internal returns (bytes32 solver) {
-        bytes32 outputId = _outputIdentifier(output);
-        ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
-        solver = claimedOrder.solver;
-        if (solver == bytes32(0)) revert NotClaimed();
-
-        address claimant = claimedOrder.claimant;
-        uint96 multiplier = claimedOrder.multiplier;
-        uint32 disputeTimestamp = claimedOrder.disputeTimestamp;
-        address disputer = claimedOrder.disputer;
-
-        // - fillTimestamp >= claimTimestamp is not checked and it is assumed the 1 day validation window is sufficient
-        // to check that the transaction was made to fill this output.
-        if (claimant != address(0) && (disputer == address(0) || fillTimestamp <= disputeTimestamp)) {
-            bool disputed = disputer != address(0);
-
-            // Delete storage; no re-entry.
-            delete claimedOrder.multiplier;
-            delete claimedOrder.claimTimestamp;
-            delete claimedOrder.claimant;
-            delete claimedOrder.disputer;
-            delete claimedOrder.disputeTimestamp;
-
-            uint256 collateralAmount = output.amount * multiplier;
-            uint256 disputeCost = collateralAmount - collateralAmount / DISPUTED_ORDER_FEE_FRACTION;
-            collateralAmount =
-                disputed ? collateralAmount * (CHALLENGER_COLLATERAL_FACTOR + 1) - disputeCost : collateralAmount;
-
-            SafeERC20.safeTransfer(COLLATERAL_TOKEN, claimant, collateralAmount);
-            if (disputed && 0 < disputeCost) {
-                SafeERC20.safeTransfer(COLLATERAL_TOKEN, DISPUTED_ORDER_FEE_DESTINATION, disputeCost);
-            }
-        }
-    }
-
-    /**
-     * @notice Claims an order.
-     * @dev An exclusive output cannot be claimed before the end of its exclusivity.
+     * @notice Claims an output for a solver. The payment has to be in the window blocks after the current height of
+     * the light client.
+     * @dev Anyone can claim, for any solver. Before the start time of an exclusive output, and at any time for an
+     * unclosable output, the solver has to be its exclusiveFor. An output is claimed once.
+     * The caller provides output.amount * multiplier of the collateral token. It is returned if the fill is proven.
+     * An unclosable output takes none.
      * @param solver Identifier to set as the solver.
      * @param orderId Input chain order identifier.
-     * @param output The output to verify.
+     * @param output The output to claim.
+     * @param fillDeadline The fill deadline of the order. Protects the caller: the claim reverts once it has passed.
+     * It is not validated against the order. A fill claimed after the deadline of its order is attested but is not
+     * accepted by the input settler.
      */
     function claim(
         bytes32 solver,
         bytes32 orderId,
-        MandateOutput calldata output
+        MandateOutput calldata output,
+        uint32 fillDeadline
     ) external {
         if (solver == bytes32(0)) revert ZeroValue();
         if (orderId == bytes32(0)) revert ZeroValue();
         OutputVerificationLib._isThisChain(output.chainId);
         OutputVerificationLib._isThisOutputSettler(output.settler);
+        if (block.timestamp > fillDeadline) revert FillDeadline();
+
+        (,, uint256 multiplier, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
+        if (block.timestamp < exclusiveUntil && solver != exclusiveFor) revert ExclusiveTo(exclusiveFor);
 
         bytes32 outputId = _outputIdentifier(output);
         ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
-        if (claimedOrder.solver != bytes32(0)) revert AlreadyClaimed(claimedOrder.solver);
-        (uint256 multiplier, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
-        if (block.timestamp < exclusiveUntil) revert ExclusiveTo(exclusiveFor);
+        if (claimedOrder.status != Status.None) revert AlreadyClaimed(claimedOrder.solver);
 
         claimedOrder.solver = solver;
-        claimedOrder.claimTimestamp = uint32(block.timestamp);
         claimedOrder.claimant = msg.sender;
-        claimedOrder.multiplier = uint64(multiplier);
+        // block.timestamp <= fillDeadline <= type(uint32).max
+        claimedOrder.claimTimestamp = uint32(block.timestamp);
+        claimedOrder.claimHeight = SafeCast.toUint32(_getLatestBlockHeight());
+        claimedOrder.status = Status.Claimed;
         // The above lines acts as a local re-entry guard. External calls are now allowed.
 
         uint256 collateralAmount = output.amount * multiplier;
-        SafeERC20.safeTransferFrom(COLLATERAL_TOKEN, msg.sender, address(this), collateralAmount);
+        if (collateralAmount != 0) {
+            uint256 expectedBalance = COLLATERAL_TOKEN.balanceOf(address(this)) + collateralAmount;
+            SafeERC20.safeTransferFrom(COLLATERAL_TOKEN, msg.sender, address(this), collateralAmount);
+            if (COLLATERAL_TOKEN.balanceOf(address(this)) != expectedBalance) revert CollateralNotReceived();
+        }
 
         emit OutputClaimed(orderId, outputId, solver);
     }
 
-    /**
-     * @notice Dispute an order.
-     * @param orderId Order Identifier
-     * @param output Output description of the order to dispute.
-     */
-    function dispute(
-        bytes32 orderId,
-        MandateOutput calldata output
-    ) external {
-        bytes32 outputId = _outputIdentifier(output);
-
-        ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
-        if (claimedOrder.claimant == address(0)) revert NotClaimed();
-        if (claimedOrder.claimTimestamp + DISPUTE_PERIOD < block.timestamp) revert TooLate();
-
-        if (claimedOrder.disputer != address(0)) revert AlreadyDisputed(claimedOrder.disputer);
-        claimedOrder.disputer = msg.sender;
-
-        uint32 currentTimestamp = uint32(block.timestamp);
-        uint32 inclusionTimestamp = uint32(claimedOrder.claimTimestamp + MIN_TIME_FOR_INCLUSION);
-        // Allow for a minimum amount of time to get the transaction included.
-        claimedOrder.disputeTimestamp = currentTimestamp < inclusionTimestamp ? inclusionTimestamp : currentTimestamp;
-
-        uint256 collateralAmount = output.amount * claimedOrder.multiplier;
-        collateralAmount = collateralAmount * CHALLENGER_COLLATERAL_FACTOR;
-        SafeERC20.safeTransferFrom(COLLATERAL_TOKEN, msg.sender, address(this), collateralAmount);
-
-        emit OutputDisputed(orderId, outputId);
-    }
+    // --- Fill --- //
 
     /**
-     * @notice Optimistically verify an order if the order has not been disputed.
-     * @param orderId Order Identifier
-     * @param output Output description of the order to dispute.
+     * @notice Proves that a claimed output has been paid on Bitcoin, in the window blocks after the height of its
+     * claim and with the confirmations it asks for.
+     * @dev Attests the fill for the solver of the claim, with the time of the claim as the time of the fill. The
+     * bond is sent to the caller of claim: if the token refuses to pay it, the call reverts. An output is proven once.
+     * @param orderId Input chain order identifier.
+     * @param output Output to prove has been filled.
+     * @param blockNum Bitcoin block number of block that included the transaction that fills the output.
+     * @param inclusionProof Context required to validate an output has been filled.
+     * @param txOutIndex Index of the output in the transaction being proved.
      */
-    function optimisticallyVerify(
+    function verify(
         bytes32 orderId,
-        MandateOutput calldata output
+        MandateOutput calldata output,
+        uint256 blockNum,
+        BtcTxProof calldata inclusionProof,
+        uint256 txOutIndex
     ) external {
-        bytes32 outputId = _outputIdentifier(output);
+        ClaimedOrder storage claimedOrder = _claimedOrder[orderId][_outputIdentifier(output)];
+        {
+            Status status = claimedOrder.status;
+            if (status != Status.Claimed) {
+                if (status == Status.None) revert NotClaimed();
+                if (status == Status.Filled) revert AlreadyFilled();
+                revert OutputClosed();
+            }
+        }
 
-        ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
-        if (claimedOrder.claimant == address(0)) revert NotClaimed();
-        if (claimedOrder.claimTimestamp + DISPUTE_PERIOD >= block.timestamp) revert TooEarly();
-        if (claimedOrder.disputer != address(0)) revert Disputed();
+        (uint256 window,, uint256 multiplier,,) = _readContext(output.context);
+        {
+            uint256 claimHeight = claimedOrder.claimHeight;
+            if (blockNum <= claimHeight || blockNum > claimHeight + window) {
+                revert OutsideWindow(claimHeight, window, blockNum);
+            }
+        }
+
+        _validatePayment(output, blockNum, inclusionProof, txOutIndex);
+
+        claimedOrder.status = Status.Filled;
 
         bytes32 solver = claimedOrder.solver;
-        bytes32 outputHash =
-            MandateOutputEncodingLib.hashFillDescription(solver, orderId, uint32(claimedOrder.claimTimestamp), output);
-        _attestations[block.chainid][output.oracle][address(this).toIdentifier()][outputHash] = true;
-        emit OutputFilled(orderId, solver, uint32(claimedOrder.claimTimestamp), output, output.amount);
+        uint32 claimTimestamp = claimedOrder.claimTimestamp;
+        bytes32 fillDescriptionHash =
+            MandateOutputEncodingLib.hashFillDescription(solver, orderId, claimTimestamp, output);
+        _attestations[block.chainid][output.oracle][address(this).toIdentifier()][fillDescriptionHash] = true;
 
-        address claimant = claimedOrder.claimant;
-        uint256 multiplier = claimedOrder.multiplier;
+        emit OutputFilled(orderId, solver, claimTimestamp, output, output.amount);
+        emit OutputVerified(inclusionProof.txId);
 
-        delete claimedOrder.multiplier;
-        delete claimedOrder.claimTimestamp;
-        delete claimedOrder.claimant;
-        delete claimedOrder.disputer;
-        delete claimedOrder.disputeTimestamp;
-        // The above lines acts as a local re-entry guard. External calls are now allowed.
-
-        uint256 collateralAmount = output.amount * multiplier;
-        SafeERC20.safeTransfer(COLLATERAL_TOKEN, claimant, collateralAmount);
-
-        emit OutputOptimisticallyVerified(orderId, outputId);
+        // The output is filled and attested. The external call is last.
+        _sendCollateral(claimedOrder.claimant, output.amount * multiplier);
     }
 
+    // --- Non-Fill --- //
+
     /**
-     * @notice Finalise a dispute if the order hasn't been proven.
-     * @param orderId Order Identifier
-     * @param output Output description of the order to dispute.
+     * @notice Attests that an output was not filled by a fill deadline.
+     * @dev Permissionless. fillDeadline is named by the caller: the input settler rebuilds the attestation from the
+     * deadline of the order, so an attestation for another deadline is inert.
+     * An output that was claimed at or before fillDeadline is attested once its claim is closed. This call closes a
+     * claim that has not been proven once the light client is far enough past the window of the claim, and sends
+     * the bond to bondRecipient. If the token refuses to pay it, the call reverts and the claim stays open. The close
+     * stands for every deadline. If the output has been proven the call reverts. The claim of an unclosable output is
+     * not closed: the call reverts for it at any height.
+     * An output that is not claimed, or was claimed after fillDeadline, is attested as it is, also if it has been
+     * proven: a fill of such a claim has a time after fillDeadline.
+     * @param orderId Input chain order identifier.
+     * @param output The output that was not filled. Must target this oracle on this chain.
+     * @param fillDeadline The fill deadline of the order. block.timestamp must exceed it.
      */
-    function finaliseDispute(
+    function attestNotFilled(
         bytes32 orderId,
-        MandateOutput calldata output
+        MandateOutput calldata output,
+        uint32 fillDeadline
     ) external {
-        bytes32 outputId = _outputIdentifier(output);
+        OutputVerificationLib._isThisChain(output.chainId);
+        OutputVerificationLib._isThisOutputSettler(output.settler);
+        if (block.timestamp <= fillDeadline) revert FillDeadlineNotPassed();
 
-        ClaimedOrder storage claimedOrder = _claimedOrder[orderId][outputId];
-        address disputer = claimedOrder.disputer;
-        uint256 multiplier = claimedOrder.multiplier;
-        if (disputer == address(0)) revert NotDisputed();
+        (uint256 window, bytes32 bondRecipient, uint256 multiplier,,) = _readContext(output.context);
 
-        uint256 numConfirmations = _getNumConfirmations(output.token);
-        uint256 proofPeriod = _getProofPeriod(numConfirmations);
-        uint256 disputeTimestamp = claimedOrder.disputeTimestamp;
+        ClaimedOrder storage claimedOrder = _claimedOrder[orderId][_outputIdentifier(output)];
+        Status status = claimedOrder.status;
+        // Whether this call closes the claim.
+        bool closes;
+        if (status != Status.None && claimedOrder.claimTimestamp <= fillDeadline) {
+            if (status == Status.Filled) revert AlreadyFilled();
+            if (status == Status.Claimed) {
+                if (output.context[0] == UNCLOSABLE_OUTPUT) revert NotClosable();
+                uint256 tip = _getLatestBlockHeight();
+                uint256 windowEnd = uint256(claimedOrder.claimHeight) + window;
+                uint256 margin = uint256(_getNumConfirmations(output.token)) + TIMEOUT_CONFIRMATION_MARGIN;
+                if (margin < TIMEOUT_MIN_BLOCKS) margin = TIMEOUT_MIN_BLOCKS;
+                if (tip < windowEnd + margin) revert TooEarly();
 
-        if (disputeTimestamp + proofPeriod >= block.timestamp) revert TooEarly();
+                claimedOrder.status = Status.Closed;
+                closes = true;
+            }
+        }
 
-        delete claimedOrder.multiplier;
-        delete claimedOrder.claimTimestamp;
-        delete claimedOrder.claimant;
-        delete claimedOrder.disputer;
-        delete claimedOrder.disputeTimestamp;
-        // The above lines acts as a local re-entry guard. External calls are now allowed.
+        bytes32 notFilledDescriptionHash =
+            MandateOutputEncodingLib.hashNotFilledDescription(orderId, fillDeadline, output);
+        _attestations[block.chainid][output.oracle][address(this).toIdentifier()][notFilledDescriptionHash] = true;
 
-        uint256 collateralAmount = output.amount * multiplier;
-        uint256 disputeCost = collateralAmount - collateralAmount / DISPUTED_ORDER_FEE_FRACTION;
-        collateralAmount = collateralAmount * (CHALLENGER_COLLATERAL_FACTOR + 1);
-        SafeERC20.safeTransfer(COLLATERAL_TOKEN, disputer, collateralAmount - disputeCost);
-        if (0 < disputeCost) SafeERC20.safeTransfer(COLLATERAL_TOKEN, DISPUTED_ORDER_FEE_DESTINATION, disputeCost);
+        emit OutputNotFilled(orderId, output, fillDeadline);
 
-        emit OutputDisputeFinalised(orderId, outputId);
+        // The claim is closed and the non-fill attested. The external call is last.
+        if (closes) _sendCollateral(address(uint160(uint256(bondRecipient))), output.amount * multiplier);
+    }
+
+    // --- Collateral --- //
+
+    /**
+     * @notice Sends a bond to its receiver. Nothing is sent, and the token is not called, for 0.
+     * @dev Called last by verify and attestNotFilled, after the output is settled. Reverts if the token refuses the
+     * transfer, and the settlement with it.
+     */
+    function _sendCollateral(
+        address to,
+        uint256 amount
+    ) internal {
+        if (amount == 0) return;
+        SafeERC20.safeTransfer(COLLATERAL_TOKEN, to, amount);
     }
 }
