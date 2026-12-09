@@ -1,0 +1,13 @@
+{
+  "lightClient": {
+    "mainnet": {
+      "blockHeight": 977760,
+      "blockHash": "0x0000000000000000000141189eb49e8b217f8e8dc9871358c4661d9f13f345cc",
+      "blockTime": 1795756640,
+      "bits": "0xa3f00117",
+      "periodStartTime": 1795756640,
+      "isTestnet": false
+    }
+  },
+  "oracle": {}
+}

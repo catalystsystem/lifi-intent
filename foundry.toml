@@ -12,6 +12,7 @@ fuzz.runs = 10_000
 fs_permissions = [
     { access = "read-write", path = "./script/wormhole.json" },
     { access = "read-write", path = "./script/polymer.json" },
+    { access = "read", path = "./script/bitcoin.json" },
     { access = "read", path = "./test/oracle/broadcaster/payloads/ethereum-sepolia" },
     { access = "read", path = "./test/oracle/bitcoin/vectors" },
     { access = "read", path = "./test/oracle/bitcoin/headers" },
