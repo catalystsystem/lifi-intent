@@ -45,7 +45,7 @@ contract CitreaOracleHarness is CitreaOracle {
 }
 
 contract CitreaOracleTest is Test {
-    event OutputClaimed(bytes32 indexed orderId, bytes32 outputId);
+    event OutputClaimed(bytes32 indexed orderId, bytes32 outputId, bytes32 solver);
 
     uint32 maxTimeIncrement = 1 days - 1;
 
@@ -138,7 +138,7 @@ contract CitreaOracleTest is Test {
         }
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output), solver);
 
         vm.prank(caller);
         citreaOracle.claim(solver, orderId, output);
@@ -961,7 +961,7 @@ contract CitreaOracleTest is Test {
         token.approve(address(citreaOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output), solver);
 
         vm.prank(caller);
         citreaOracle.claim(solver, orderId, output);
@@ -1035,7 +1035,7 @@ contract CitreaOracleTest is Test {
         token.approve(address(citreaOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output), solver);
 
         vm.prank(caller);
         citreaOracle.claim(solver, orderId, output);
@@ -1114,7 +1114,7 @@ contract CitreaOracleTest is Test {
         bytes32 outputId = citreaOracle.outputIdentifier(output);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output), solver);
 
         vm.prank(caller);
         citreaOracle.claim(solver, orderId, output);
@@ -1180,7 +1180,7 @@ contract CitreaOracleTest is Test {
         bytes32 outputId = citreaOracle.outputIdentifier(output);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output), solver);
 
         vm.prank(caller);
         citreaOracle.claim(solver, orderId, output);
@@ -1332,7 +1332,7 @@ contract CitreaOracleTest is Test {
         token.approve(address(citreaOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output), solver);
 
         vm.prank(caller);
         citreaOracle.claim(solver, orderId, output);
@@ -1391,7 +1391,7 @@ contract CitreaOracleTest is Test {
         token.approve(address(citreaOracle), collateralAmount);
 
         vm.expectEmit();
-        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output));
+        emit OutputClaimed(orderId, citreaOracle.outputIdentifier(output), solver);
 
         vm.prank(caller);
         citreaOracle.claim(solver, orderId, output);
