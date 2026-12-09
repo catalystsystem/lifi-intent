@@ -3,8 +3,11 @@ pragma solidity ^0.8.26;
 
 import { InputSettlerBase } from "../../src/input/InputSettlerBase.sol";
 import { InputSettlerCompact } from "../../src/input/compact/InputSettlerCompact.sol";
+import { InputSettlerEscrow } from "../../src/input/escrow/InputSettlerEscrow.sol";
 import { HooklessInputSettlerCompact } from "../../src/input/hookless/HooklessInputSettlerCompact.sol";
+import { MandateOutput } from "../../src/input/types/MandateOutputType.sol";
 import { StandardOrder } from "../../src/input/types/StandardOrderType.sol";
+import { BitcoinOracle } from "../../src/integrations/oracles/bitcoin/BitcoinOracle.sol";
 
 import { InputSettlerCompactTestBase } from "../input/compact/InputSettlerCompact.base.t.sol";
 import { MockERC20 } from "../mocks/MockERC20.sol";
@@ -173,5 +176,77 @@ contract BitcoinPayoutCompactTest is InputSettlerCompactTestBase, BitcoinPayoutS
         _finalise(order, _id(user), CLAIM_TIME, _id(user));
         assertEq(token.balanceOf(user), AMOUNT);
         assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.Claimed));
+    }
+
+    // --- The window and the close of a claim --- //
+
+    /// @dev The payment is mined in the last block of the window of the claim and is proven 7 blocks later, the last
+    /// height at which the claim cannot be closed. The order is finalised to the user before `expires`, and no
+    /// non-fill is attested for its deadline from then on.
+    function test_payment_in_the_window_is_proven_and_finalised_before_expiry() external {
+        Payment memory payment = _paymentC();
+        assertEq(payment.blockNum, WINDOW_END);
+        StandardOrder memory order = _order(_output(payment, _context(user)), 0);
+        MandateOutput memory output = order.outputs[0];
+        bytes32 orderId = _lockAndClaim(order, user);
+
+        // 858616 + 8 - 1.
+        _mineTo(858623);
+        assertGt(vm.getBlockTimestamp(), FILL_DEADLINE);
+        vm.expectRevert(BitcoinOracle.TooEarly.selector);
+        _attestNotFilled(orderId, output, FILL_DEADLINE);
+
+        _prove(orderId, output, payment);
+        assertTrue(_isAttested(orderId, output, _id(user), CLAIM_TIME));
+
+        _mineTo(858624);
+        vm.expectRevert(BitcoinOracle.AlreadyFilled.selector);
+        _attestNotFilled(orderId, output, FILL_DEADLINE);
+
+        assertLt(vm.getBlockTimestamp(), EXPIRES);
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
+        assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.Claimed));
+        assertEq(token.balanceOf(user), AMOUNT);
+        assertEq(token.balanceOf(solver), 0);
+        assertEq(token.balanceOf(relayer), 0);
+        assertEq(_locked(), 0);
+    }
+
+    /// @dev Accepted behaviour. The user paid in the window of the claim, and the claim is closed by a non-fill
+    /// before anyone has proven the payment. The payment can no longer be proven and the order cannot be finalised,
+    /// although `expires` has not come and the resource lock is still in place. The Compact settler has no
+    /// refundOnNonFill: the lock stays with the solver until it withdraws it. The user has paid on Bitcoin and is
+    /// not paid. Whoever proves payments has to do so before the height of the timeout.
+    function test_accepted_claim_closed_before_the_proof_cannot_be_finalised_while_the_lock_is_in_place() external {
+        Payment memory payment = _paymentA();
+        StandardOrder memory order = _order();
+        MandateOutput memory output = order.outputs[0];
+        bytes32 orderId = _lockAndClaim(order, user);
+
+        // Payment A is in 858615, the first block of the window. The claim can be closed from 858616 + 8.
+        _mineTo(858624);
+        _attestNotFilled(orderId, output, FILL_DEADLINE);
+        assertTrue(_isNotFilledAttested(orderId, output, FILL_DEADLINE));
+        assertEq(uint8(_status(orderId, output)), uint8(BitcoinOracle.Status.Closed));
+
+        vm.expectRevert(BitcoinOracle.OutputClosed.selector);
+        _prove(orderId, output, payment);
+        assertFalse(_isAttested(orderId, output, _id(user), CLAIM_TIME));
+
+        // The order has not expired, its lock is in place and its allocator authorises the claim.
+        assertLt(vm.getBlockTimestamp(), EXPIRES);
+        assertEq(_locked(), AMOUNT);
+        _assertNotFinalisable(order, user, CLAIM_TIME);
+        assertEq(uint8(hookless.orderStatus(orderId)), uint8(InputSettlerCompact.OrderStatus.None));
+
+        // The settler does not act on the non-fill.
+        (bool success,) = address(hookless).call(abi.encodeCall(InputSettlerEscrow.refundOnNonFill, (order, 0)));
+        assertFalse(success);
+        assertEq(_locked(), AMOUNT);
+
+        _reclaim(order);
+        assertEq(token.balanceOf(solver), AMOUNT);
+        assertEq(token.balanceOf(user), 0);
+        assertEq(_locked(), 0);
     }
 }
