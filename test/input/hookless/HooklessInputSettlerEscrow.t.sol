@@ -13,13 +13,17 @@ import { IInputSettlerEscrow } from "../../../src/interfaces/IInputSettlerEscrow
 import { LibAddress } from "../../../src/libs/LibAddress.sol";
 import { MandateOutputEncodingLib } from "../../../src/libs/MandateOutputEncodingLib.sol";
 
+import { HooklessCompactERC1271Wallet } from "../../mocks/HooklessCompactERC1271Wallet.sol";
+import { HooklessCompactERC20 } from "../../mocks/HooklessCompactERC20.sol";
 import {
     HooklessFeeOnTransferERC20,
     HooklessHookERC20,
     HooklessNoNativeReceiver
 } from "../../mocks/HooklessEscrowMocks.sol";
+import { HooklessFinaliseReceiver } from "../../mocks/HooklessFinaliseReceiver.sol";
 import { MockERC20 } from "../../mocks/MockERC20.sol";
 import { InputSettlerEscrowTestBase } from "../escrow/InputSettlerEscrow.base.t.sol";
+import { Errors } from "openzeppelin/utils/Errors.sol";
 import { Ownable } from "solady/auth/Ownable.sol";
 
 /// @dev Exposes the Permit2 address the settler collects through.
@@ -52,6 +56,7 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
     address anyone = makeAddr("anyone");
     address feeOwner = makeAddr("feeOwner");
     bytes32 recipientId;
+    uint256 recipientKey;
 
     uint32 fillDeadline;
     uint32 expires;
@@ -60,6 +65,7 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         super.setUp();
         settler = new HooklessInputSettlerEscrow(feeOwner);
         recipientId = recipient.toIdentifier();
+        (, recipientKey) = makeAddrAndKey("recipient");
 
         fillDeadline = uint32(vm.getBlockTimestamp()) + 1 hours;
         expires = fillDeadline + PROOF_WINDOW;
@@ -1558,6 +1564,520 @@ contract HooklessInputSettlerEscrowTest is InputSettlerEscrowTestBase {
         settler.purchaseOrder(order, recipientId, purchaser, type(uint256).max);
         _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
         assertEq(hookToken.balanceOf(purchaser), AMOUNT);
+    }
+
+    // --- Finalise with signature --- //
+
+    // `finaliseWithSignature` is inherited from InputSettlerEscrow unchanged. The order owner signs a destination and a
+    // call, and anyone submits the signature.
+
+    bytes32 constant ALLOW_OPEN_TYPEHASH = keccak256("AllowOpen(bytes32 orderId,bytes32 destination,bytes call)");
+
+    /// @dev Where `recipient` signs an order to be finalised to.
+    address target = makeAddr("target");
+
+    function _domainSeparator(
+        string memory name,
+        uint256 chainId,
+        address verifyingContract
+    ) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(bytes(name)),
+                keccak256("1"),
+                chainId,
+                verifyingContract
+            )
+        );
+    }
+
+    /// @dev Signature of `privateKey` that allows `orderId` to be finalised to `targetId` with `call`, under
+    /// `domainSeparator`.
+    function _allowOpen(
+        uint256 privateKey,
+        bytes32 domainSeparator,
+        bytes32 orderId,
+        bytes32 targetId,
+        bytes memory call
+    ) internal pure returns (bytes memory) {
+        bytes32 structHash = keccak256(abi.encode(ALLOW_OPEN_TYPEHASH, orderId, targetId, keccak256(call)));
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(privateKey, keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash)));
+        return bytes.concat(r, s, bytes1(v));
+    }
+
+    /// @dev Signature of `recipient` for this settler.
+    function _allowOpen(
+        bytes32 orderId,
+        bytes32 targetId,
+        bytes memory call
+    ) internal view returns (bytes memory) {
+        return _allowOpen(recipientKey, settler.DOMAIN_SEPARATOR(), orderId, targetId, call);
+    }
+
+    /// @dev `anyone` submits `signature` for an order whose fill is attested with `recipient` as its solver.
+    function _finaliseWithSignature(
+        StandardOrder memory order,
+        bytes32 targetId,
+        bytes memory call,
+        bytes memory signature
+    ) internal {
+        vm.prank(anyone);
+        settler.finaliseWithSignature(order, _solveParams(), targetId, call, signature);
+    }
+
+    function _assertInvalidSigner(
+        StandardOrder memory order,
+        bytes32 targetId,
+        bytes memory call,
+        bytes memory signature
+    ) internal {
+        vm.expectRevert(InputSettlerBase.InvalidSigner.selector);
+        _finaliseWithSignature(order, targetId, call, signature);
+    }
+
+    /// @dev With a signature of the order owner anyone finalises to the destination the owner signed. The owner and
+    /// the caller are paid nothing.
+    function test_finalise_with_signature(
+        uint128 amount,
+        address caller
+    ) external {
+        vm.assume(caller != target && caller != address(settler));
+        StandardOrder memory order = _order(address(token), amount, address(this));
+        bytes32 orderId = _open(order);
+        _attest(order, recipientId, fillDeadline);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory signature = _allowOpen(orderId, targetId, hex"");
+        uint256 callerBalance = token.balanceOf(caller);
+        uint256 recipientBalance = token.balanceOf(recipient);
+
+        vm.expectEmit();
+        emit InputSettlerBase.Finalised(orderId, recipientId, targetId);
+        vm.prank(caller);
+        settler.finaliseWithSignature(order, _solveParams(), targetId, hex"", signature);
+
+        assertEq(token.balanceOf(target), amount);
+        assertEq(token.balanceOf(recipient), recipientBalance);
+        assertEq(token.balanceOf(caller), callerBalance);
+        assertEq(token.balanceOf(address(settler)), 0);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Claimed);
+    }
+
+    /// @dev A signed call is delivered to the destination with the order's inputs, once it has been paid. Without a
+    /// call the destination is not called.
+    function test_finalise_with_signature_calls_destination() external {
+        HooklessFinaliseReceiver receiver = new HooklessFinaliseReceiver(address(token));
+        bytes32 receiverId = address(receiver).toIdentifier();
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        uint256 snapshot = vm.snapshotState();
+
+        _finaliseWithSignature(order, receiverId, hex"", _allowOpen(orderId, receiverId, hex""));
+        assertEq(token.balanceOf(address(receiver)), AMOUNT);
+        assertEq(receiver.calls(), 0);
+
+        vm.revertToState(snapshot);
+        bytes memory call = hex"c0ffee";
+        _finaliseWithSignature(order, receiverId, call, _allowOpen(orderId, receiverId, call));
+
+        assertEq(receiver.calls(), 1);
+        assertEq(receiver.caller(), address(settler));
+        assertEq(receiver.inputsHash(), keccak256(abi.encode(order.inputs)));
+        assertEq(receiver.executionData(), call);
+        assertEq(receiver.balanceAtCall(), AMOUNT);
+        assertEq(token.balanceOf(address(receiver)), AMOUNT);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Claimed);
+    }
+
+    /// @dev A destination that rejects the call undoes the whole finalisation. The order stays open and the same
+    /// signature finalises it once the destination accepts the call.
+    function test_finalise_with_signature_revert_destination_rejects_call() external {
+        HooklessFinaliseReceiver receiver = new HooklessFinaliseReceiver(address(token));
+        bytes32 receiverId = address(receiver).toIdentifier();
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        bytes memory call = hex"c0ffee";
+        bytes memory signature = _allowOpen(orderId, receiverId, call);
+        receiver.setReject(true);
+
+        vm.expectRevert(HooklessFinaliseReceiver.Rejected.selector);
+        _finaliseWithSignature(order, receiverId, call, signature);
+        assertEq(token.balanceOf(address(receiver)), 0);
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        receiver.setReject(false);
+        _finaliseWithSignature(order, receiverId, call, signature);
+        assertEq(token.balanceOf(address(receiver)), AMOUNT);
+        assertEq(receiver.calls(), 1);
+    }
+
+    /// @dev The signature has to be the order owner's, for this order, destination and call, under the domain of this
+    /// settler on this chain.
+    function test_finalise_with_signature_revert_invalid_signer() external {
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        StandardOrder memory other = _order(AMOUNT);
+        other.nonce = 1;
+        bytes32 otherOrderId = _open(other);
+        bytes32 targetId = target.toIdentifier();
+        bytes32 separator = settler.DOMAIN_SEPARATOR();
+        assertEq(separator, _domainSeparator("OIFHooklessEscrow", block.chainid, address(settler)));
+        (, uint256 anyoneKey) = makeAddrAndKey("anyone");
+
+        // Not the order owner: the caller, the sponsor, nobody.
+        _assertInvalidSigner(order, targetId, hex"", _allowOpen(anyoneKey, separator, orderId, targetId, hex""));
+        _assertInvalidSigner(order, targetId, hex"", _allowOpen(solverPrivateKey, separator, orderId, targetId, hex""));
+        _assertInvalidSigner(order, targetId, hex"", hex"");
+
+        // The order owner, for another destination, call or order.
+        _assertInvalidSigner(order, targetId, hex"", _allowOpen(orderId, anyone.toIdentifier(), hex""));
+        _assertInvalidSigner(order, targetId, hex"", _allowOpen(orderId, targetId, hex"01"));
+        _assertInvalidSigner(order, targetId, hex"01", _allowOpen(orderId, targetId, hex""));
+        _assertInvalidSigner(order, targetId, hex"", _allowOpen(otherOrderId, targetId, hex""));
+
+        // The order owner, under another domain: the standard settler, the name of the hookless Compact settler,
+        // another deployment of this settler, another chain.
+        bytes32[4] memory separators = [
+            InputSettlerEscrow(inputSettlerEscrow).DOMAIN_SEPARATOR(),
+            _domainSeparator("OIFHooklessCompact", block.chainid, address(settler)),
+            new HooklessInputSettlerEscrow(feeOwner).DOMAIN_SEPARATOR(),
+            _domainSeparator("OIFHooklessEscrow", block.chainid + 1, address(settler))
+        ];
+        for (uint256 i; i < separators.length; ++i) {
+            assertNotEq(separators[i], separator);
+            _assertInvalidSigner(
+                order, targetId, hex"", _allowOpen(recipientKey, separators[i], orderId, targetId, hex"")
+            );
+        }
+
+        assertEq(token.balanceOf(address(settler)), 2 * AMOUNT);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        _finaliseWithSignature(order, targetId, hex"", _allowOpen(orderId, targetId, hex""));
+        assertEq(token.balanceOf(target), AMOUNT);
+        _assertStatus(other, InputSettlerEscrow.OrderStatus.Deposited);
+    }
+
+    function test_finalise_with_signature_revert_no_destination() external {
+        StandardOrder memory order = _order(AMOUNT);
+        bytes memory signature = _allowOpen(_open(order), bytes32(0), hex"");
+
+        vm.expectRevert(InputSettlerBase.NoDestination.selector);
+        _finaliseWithSignature(order, bytes32(0), hex"", signature);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+    }
+
+    /// @dev The signature is checked against the solver the caller names, and that solver against the oracle. A caller
+    /// that names itself and signs for itself is not attested.
+    function test_finalise_with_signature_revert_signer_not_attested() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        bytes32 orderId = _open(order);
+        _attest(order, recipientId, fillDeadline);
+        (, uint256 anyoneKey) = makeAddrAndKey("anyone");
+        bytes32 anyoneId = anyone.toIdentifier();
+        bytes memory signature = _allowOpen(anyoneKey, settler.DOMAIN_SEPARATOR(), orderId, anyoneId, hex"");
+
+        vm.prank(anyone);
+        vm.expectRevert(InvalidProofSeries.selector);
+        settler.finaliseWithSignature(order, _solveParams(anyoneId, fillDeadline), anyoneId, hex"", signature);
+
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+    }
+
+    /// @dev A signature does not replace the proof of the fill. Submitted too early it reverts and is not used up.
+    function test_finalise_with_signature_revert_not_attested_then_attested() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        bytes32 orderId = _open(order);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory signature = _allowOpen(orderId, targetId, hex"");
+
+        vm.expectRevert(InvalidProofSeries.selector);
+        _finaliseWithSignature(order, targetId, hex"", signature);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        _attest(order, recipientId, fillDeadline);
+        _finaliseWithSignature(order, targetId, hex"", signature);
+        assertEq(token.balanceOf(target), AMOUNT);
+    }
+
+    /// @dev With several outputs the order owner is the solver of the first. The solver of another output cannot sign
+    /// the inputs away, whichever order it names the solvers in.
+    function test_finalise_with_signature_two_outputs_solver_of_the_first_signs() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        MandateOutput[] memory outputs = new MandateOutput[](2);
+        outputs[0] = order.outputs[0];
+        outputs[1] = MandateOutput({
+            oracle: outputs[0].oracle,
+            settler: outputs[0].settler,
+            chainId: outputs[0].chainId,
+            token: outputs[0].token,
+            amount: outputs[0].amount + 1,
+            recipient: outputs[0].recipient,
+            callbackData: hex"",
+            context: _context(anyone)
+        });
+        order.outputs = outputs;
+        bytes32 orderId = _open(order);
+        bytes32 anyoneId = anyone.toIdentifier();
+        bytes32 targetId = target.toIdentifier();
+        // The oracle attests both fills together: the first by recipient, the second by anyone.
+        _validProofSeries[
+            bytes.concat(_proofSeries(outputs[0], orderId, recipientId), _proofSeries(outputs[1], orderId, anyoneId))
+        ] = true;
+        InputSettlerBase.SolveParams[] memory solveParams = new InputSettlerBase.SolveParams[](2);
+        solveParams[0] = InputSettlerBase.SolveParams({ timestamp: fillDeadline, solver: recipientId });
+        solveParams[1] = InputSettlerBase.SolveParams({ timestamp: fillDeadline, solver: anyoneId });
+        InputSettlerBase.SolveParams[] memory swapped = new InputSettlerBase.SolveParams[](2);
+        swapped[0] = solveParams[1];
+        swapped[1] = solveParams[0];
+        (, uint256 anyoneKey) = makeAddrAndKey("anyone");
+        bytes memory signature = _allowOpen(anyoneKey, settler.DOMAIN_SEPARATOR(), orderId, targetId, hex"");
+
+        vm.expectRevert(InputSettlerBase.InvalidSigner.selector);
+        settler.finaliseWithSignature(order, solveParams, targetId, hex"", signature);
+        vm.expectRevert(InvalidProofSeries.selector);
+        settler.finaliseWithSignature(order, swapped, targetId, hex"", signature);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        signature = _allowOpen(orderId, targetId, hex"");
+        vm.prank(anyone);
+        settler.finaliseWithSignature(order, solveParams, targetId, hex"", signature);
+        assertEq(token.balanceOf(target), AMOUNT);
+        assertEq(token.balanceOf(anyone), 0);
+    }
+
+    /// @dev A signature lifts none of the checks on the order: that it was opened, that its fill was in time and that
+    /// this is its chain.
+    function test_finalise_with_signature_revert_order_checks() external {
+        StandardOrder memory order = _order(AMOUNT);
+        // The escrow holds the input of another order.
+        StandardOrder memory other = _order(AMOUNT);
+        other.nonce = 1;
+        _open(other);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory signature = _allowOpen(settler.orderIdentifier(order), targetId, hex"");
+
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        _finaliseWithSignature(order, targetId, hex"", signature);
+
+        _open(order);
+        vm.expectRevert(abi.encodeWithSelector(InputSettlerBase.FilledTooLate.selector, fillDeadline, fillDeadline + 1));
+        settler.finaliseWithSignature(order, _solveParams(recipientId, fillDeadline + 1), targetId, hex"", signature);
+
+        uint256 originChainId = order.originChainId;
+        vm.chainId(originChainId + 1);
+        signature = _allowOpen(settler.orderIdentifier(order), targetId, hex"");
+        vm.expectRevert(abi.encodeWithSelector(InputSettlerBase.WrongChain.selector, originChainId, originChainId + 1));
+        _finaliseWithSignature(order, targetId, hex"", signature);
+    }
+
+    /// @dev A purchase makes the purchaser the order owner. The solver's signature stops working and the purchaser's
+    /// is the one that counts.
+    function test_finalise_with_signature_purchased() external {
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory solverSignature = _allowOpen(orderId, targetId, hex"");
+        _purchase(order, recipientId);
+
+        _assertInvalidSigner(order, targetId, hex"", solverSignature);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        bytes memory purchaserSignature =
+            _allowOpen(purchaserPrivateKey, settler.DOMAIN_SEPARATOR(), orderId, targetId, hex"");
+        vm.expectEmit();
+        emit InputSettlerBase.Finalised(orderId, recipientId, targetId);
+        _finaliseWithSignature(order, targetId, hex"", purchaserSignature);
+
+        assertEq(token.balanceOf(target), AMOUNT);
+        assertEq(token.balanceOf(purchaser), 0);
+        // What the purchaser paid it.
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(token.balanceOf(address(settler)), 0);
+    }
+
+    /// @dev A purchase from a solver the fill is not credited to leaves the order owner as it was.
+    function test_finalise_with_signature_purchased_from_another_solver() external {
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        bytes32 targetId = target.toIdentifier();
+        _purchase(order, anyone.toIdentifier());
+        assertEq(token.balanceOf(anyone), AMOUNT);
+
+        _finaliseWithSignature(order, targetId, hex"", _allowOpen(orderId, targetId, hex""));
+        assertEq(token.balanceOf(target), AMOUNT);
+        assertEq(token.balanceOf(purchaser), 0);
+    }
+
+    /// @dev An order is finalised once, whichever way.
+    function test_finalise_with_signature_revert_twice() external {
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        // A second order keeps the escrow funded: only the status stops a second payment.
+        StandardOrder memory other = _order(AMOUNT);
+        other.nonce = 1;
+        _open(other);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory signature = _allowOpen(orderId, targetId, hex"");
+
+        _finaliseWithSignature(order, targetId, hex"", signature);
+
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        _finaliseWithSignature(order, targetId, hex"", signature);
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        settler.finalise(order, _solveParams(), recipientId, hex"");
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        settler.finalise(order, _solveParams());
+
+        assertEq(token.balanceOf(target), AMOUNT);
+        assertEq(token.balanceOf(recipient), 0);
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+    }
+
+    /// @dev Anyone can finalise to the order owner before its signature is submitted. The signature is then void.
+    function test_finalise_then_with_signature_reverts() external {
+        StandardOrder memory order = _order(AMOUNT);
+        bytes32 orderId = _open(order);
+        StandardOrder memory other = _order(AMOUNT);
+        other.nonce = 1;
+        _open(other);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory signature = _allowOpen(orderId, targetId, hex"");
+
+        vm.prank(anyone);
+        settler.finalise(order, _solveParams());
+
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        _finaliseWithSignature(order, targetId, hex"", signature);
+
+        assertEq(token.balanceOf(recipient), AMOUNT);
+        assertEq(token.balanceOf(target), 0);
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
+    }
+
+    /// @dev An order owner that is a contract signs through ERC-1271.
+    function test_finalise_with_signature_erc1271_owner() external {
+        (address signer, uint256 signerKey) = makeAddrAndKey("signer");
+        (, uint256 anyoneKey) = makeAddrAndKey("anyone");
+        bytes32 walletId = address(new HooklessCompactERC1271Wallet(signer)).toIdentifier();
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        bytes32 orderId = _open(order);
+        _attest(order, walletId, fillDeadline);
+        bytes32 targetId = target.toIdentifier();
+        bytes32 separator = settler.DOMAIN_SEPARATOR();
+
+        bytes memory signature = _allowOpen(anyoneKey, separator, orderId, targetId, hex"");
+        vm.expectRevert(InputSettlerBase.InvalidSigner.selector);
+        settler.finaliseWithSignature(order, _solveParams(walletId, fillDeadline), targetId, hex"", signature);
+
+        signature = _allowOpen(signerKey, separator, orderId, targetId, hex"");
+        vm.prank(anyone);
+        settler.finaliseWithSignature(order, _solveParams(walletId, fillDeadline), targetId, hex"", signature);
+        assertEq(token.balanceOf(target), AMOUNT);
+    }
+
+    /// @dev An order owner that the input token refuses to pay cannot be finalised to. With its signature the order
+    /// is finalised to an address that can be paid.
+    function test_finalise_with_signature_owner_cannot_receive_token() external {
+        HooklessCompactERC20 payToken = new HooklessCompactERC20();
+        StandardOrder memory order = _order(address(payToken), AMOUNT, alwaysYesOracle);
+        bytes32 orderId = _open(order);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory toItself = _allowOpen(orderId, recipientId, hex"");
+        payToken.setBlocked(recipient, true);
+
+        vm.expectRevert(abi.encodeWithSelector(HooklessCompactERC20.Blocked.selector, recipient));
+        settler.finalise(order, _solveParams(), recipientId, hex"");
+        vm.expectRevert(abi.encodeWithSelector(HooklessCompactERC20.Blocked.selector, recipient));
+        settler.finalise(order, _solveParams());
+        vm.expectRevert(abi.encodeWithSelector(HooklessCompactERC20.Blocked.selector, recipient));
+        _finaliseWithSignature(order, recipientId, hex"", toItself);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        _finaliseWithSignature(order, targetId, hex"", _allowOpen(orderId, targetId, hex""));
+        assertEq(payToken.balanceOf(target), AMOUNT);
+        assertEq(payToken.balanceOf(address(settler)), 0);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Claimed);
+    }
+
+    /// @dev A native input is paid to the signed destination.
+    function test_finalise_with_signature_native_input() external {
+        StandardOrder memory order = _order(address(0), AMOUNT, alwaysYesOracle);
+        vm.deal(solver, AMOUNT);
+        vm.prank(solver);
+        settler.open{ value: AMOUNT }(order);
+        bytes32 orderId = settler.orderIdentifier(order);
+        bytes32 targetId = target.toIdentifier();
+
+        _finaliseWithSignature(order, targetId, hex"", _allowOpen(orderId, targetId, hex""));
+        assertEq(target.balance, AMOUNT);
+        assertEq(recipient.balance, 0);
+        assertEq(address(settler).balance, 0);
+    }
+
+    /// @dev An order owner that is a contract and cannot receive native value has the order finalised elsewhere.
+    function test_finalise_with_signature_owner_rejects_native() external {
+        (address signer, uint256 signerKey) = makeAddrAndKey("signer");
+        address wallet = address(new HooklessCompactERC1271Wallet(signer));
+        bytes32 walletId = wallet.toIdentifier();
+        StandardOrder memory order = _order(address(0), AMOUNT, alwaysYesOracle);
+        vm.deal(solver, AMOUNT);
+        vm.prank(solver);
+        settler.open{ value: AMOUNT }(order);
+        bytes32 orderId = settler.orderIdentifier(order);
+        bytes32 targetId = target.toIdentifier();
+
+        vm.expectRevert(Errors.FailedCall.selector);
+        settler.finalise(order, _solveParams(walletId, fillDeadline), walletId, hex"");
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        bytes memory signature = _allowOpen(signerKey, settler.DOMAIN_SEPARATOR(), orderId, targetId, hex"");
+        vm.prank(anyone);
+        settler.finaliseWithSignature(order, _solveParams(walletId, fillDeadline), targetId, hex"", signature);
+        assertEq(target.balance, AMOUNT);
+        assertEq(wallet.balance, 0);
+    }
+
+    /// @dev Like `finalise`, it is not blocked after the expiry of the order. Whichever of it and `refund` comes first
+    /// settles the order.
+    function test_finalise_with_signature_after_expiry_then_refund_reverts() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        bytes32 orderId = _open(order);
+        _attest(order, recipientId, fillDeadline);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory signature = _allowOpen(orderId, targetId, hex"");
+
+        vm.warp(uint256(expires) + 1 days);
+        _finaliseWithSignature(order, targetId, hex"", signature);
+        assertEq(token.balanceOf(target), AMOUNT);
+
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        settler.refund(order);
+        assertEq(token.balanceOf(solver), 0);
+    }
+
+    function test_refund_then_finalise_with_signature_reverts() external {
+        StandardOrder memory order = _order(address(token), AMOUNT, address(this));
+        bytes32 orderId = _open(order);
+        _attest(order, recipientId, fillDeadline);
+        // A second order keeps the escrow funded: only the status stops a second payment.
+        StandardOrder memory other = _order(AMOUNT);
+        other.nonce = 1;
+        _open(other);
+        bytes32 targetId = target.toIdentifier();
+        bytes memory signature = _allowOpen(orderId, targetId, hex"");
+
+        vm.warp(uint256(expires) + 1);
+        settler.refund(order);
+
+        vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+        _finaliseWithSignature(order, targetId, hex"", signature);
+        assertEq(token.balanceOf(solver), AMOUNT);
+        assertEq(token.balanceOf(target), 0);
+        assertEq(token.balanceOf(address(settler)), AMOUNT);
     }
 
     // --- Reentrancy --- //

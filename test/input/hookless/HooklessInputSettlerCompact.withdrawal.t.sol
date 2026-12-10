@@ -240,4 +240,124 @@ contract HooklessInputSettlerCompactWithdrawalTest is HooklessInputSettlerCompac
         _finalise(order, bytes32(uint256(uint160(solver))));
         assertEq(theCompact.balanceOf(solver, tokenId), 10);
     }
+
+    // --- Signed destination --- //
+
+    // In `finaliseWithSignature` the address that is paid is the destination the order owner signed. The check is
+    // keyed to it: the caller that may be left with the resource lock is that destination, not the order owner.
+
+    /// @dev Anyone submits the order owner's signature and the destination is paid the token.
+    function test_signed_destination_is_paid_token() external {
+        StandardOrder memory order = _payTokenOrder();
+        uint256 tokenId = order.inputs[0][0];
+        bytes memory ownerSignature = _allowOpen(order, targetId, hex"");
+
+        _finaliseWithSignature(caller, order, targetId, ownerSignature);
+
+        assertEq(payToken.balanceOf(target), AMOUNT);
+        assertEq(payToken.balanceOf(recipient), 0);
+        assertEq(theCompact.balanceOf(target, tokenId), 0);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
+    }
+
+    /// @dev Nobody but the signed destination can finalise an order whose token it cannot be paid: not a third party,
+    /// not the sponsor, and not the order owner that signed. The destination submits the signature itself and
+    /// receives the resource lock.
+    function test_signed_destination_cannot_receive_token() external {
+        StandardOrder memory order = _payTokenOrder();
+        uint256 tokenId = order.inputs[0][0];
+        bytes memory ownerSignature = _allowOpen(order, targetId, hex"");
+        payToken.setBlocked(target, true);
+
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finaliseWithSignature(caller, order, targetId, ownerSignature);
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finaliseWithSignature(solver, order, targetId, ownerSignature);
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finaliseWithSignature(recipient, order, targetId, ownerSignature);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.None);
+        assertEq(theCompact.balanceOf(solver, tokenId), AMOUNT);
+        assertEq(theCompact.balanceOf(target, tokenId), 0);
+
+        _finaliseWithSignature(target, order, targetId, ownerSignature);
+
+        assertEq(payToken.balanceOf(target), 0);
+        assertEq(payToken.balanceOf(address(theCompact)), AMOUNT);
+        assertEq(theCompact.balanceOf(target, tokenId), AMOUNT);
+        assertEq(theCompact.balanceOf(recipient, tokenId), 0);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
+    }
+
+    /// @dev An order owner that cannot be paid the token signs for an address that can, and anyone finalises there.
+    function test_signed_destination_when_owner_cannot_receive_token() external {
+        StandardOrder memory order = _payTokenOrder();
+        bytes memory ownerSignature = _allowOpen(order, targetId, hex"");
+        payToken.setBlocked(recipient, true);
+
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finalise(order, recipientId);
+
+        _finaliseWithSignature(caller, order, targetId, ownerSignature);
+        assertEq(payToken.balanceOf(target), AMOUNT);
+        assertEq(theCompact.balanceOf(recipient, order.inputs[0][0]), 0);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
+    }
+
+    /// @dev A signed destination with a lock tag asks for the resource lock. Anyone finalises to it.
+    function test_signed_destination_with_lock_tag_is_paid_the_resource_lock() external {
+        StandardOrder memory order = _payTokenOrder();
+        uint256 tokenId = order.inputs[0][0];
+        bytes32 tagged = _withLockTag(alwaysOkAllocatorLockTag, target);
+        bytes memory ownerSignature = _allowOpen(order, tagged, hex"");
+
+        _finaliseWithSignature(caller, order, tagged, ownerSignature);
+
+        assertEq(payToken.balanceOf(target), 0);
+        assertEq(theCompact.balanceOf(target, tokenId), AMOUNT);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
+    }
+
+    /// @dev A signed destination that already holds the resource lock is finalised like any other.
+    function test_signed_destination_holding_the_lock_is_paid_token() external {
+        StandardOrder memory order = _payTokenOrder();
+        uint256 tokenId = order.inputs[0][0];
+        assertEq(_deposit(target, address(payToken), alwaysOkAllocatorLockTag, 7), tokenId);
+        bytes memory ownerSignature = _allowOpen(order, targetId, hex"");
+
+        _finaliseWithSignature(caller, order, targetId, ownerSignature);
+
+        assertEq(payToken.balanceOf(target), AMOUNT);
+        assertEq(theCompact.balanceOf(target, tokenId), 7);
+    }
+
+    /// @dev The order owner signs the sponsor as destination: it is paid from its own lock. A withdrawal lowers its
+    /// balance of the lock, the fallback leaves it unchanged and is accepted only from the sponsor.
+    function test_signed_destination_is_sponsor() external {
+        StandardOrder memory order = _payTokenOrder();
+        uint256 tokenId = order.inputs[0][0];
+        bytes32 solverId = bytes32(uint256(uint160(solver)));
+        bytes memory ownerSignature = _allowOpen(order, solverId, hex"");
+        uint256 snapshot = vm.snapshotState();
+
+        _finaliseWithSignature(caller, order, solverId, ownerSignature);
+        assertEq(payToken.balanceOf(solver), AMOUNT);
+        assertEq(payToken.balanceOf(recipient), 0);
+        assertEq(theCompact.balanceOf(solver, tokenId), 0);
+
+        vm.revertToState(snapshot);
+        payToken.setBlocked(solver, true);
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finaliseWithSignature(caller, order, solverId, ownerSignature);
+        vm.expectRevert(HooklessInputSettlerCompact.WithdrawalFailed.selector);
+        _finaliseWithSignature(recipient, order, solverId, ownerSignature);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.None);
+
+        _finaliseWithSignature(solver, order, solverId, ownerSignature);
+        assertEq(payToken.balanceOf(solver), 0);
+        assertEq(theCompact.balanceOf(solver, tokenId), AMOUNT);
+        _assertStatus(order, InputSettlerCompact.OrderStatus.Claimed);
+    }
 }
