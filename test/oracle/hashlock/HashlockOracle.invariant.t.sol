@@ -44,6 +44,11 @@ contract HashlockOracleHandler is Test {
     /// @dev Set if the oracle ever changed `revealedAt` once set, or accepted a wrong secret.
     bool public revealedAtChanged;
     bool public wrongSecretAccepted;
+    /// @dev Set if a call of the oracle succeeded or reverted other than the model allows. The first mismatch is
+    /// kept: what the model expected and what was observed, with 0 for success.
+    bool public outcomeMismatch;
+    bytes4 public mismatchExpected;
+    bytes4 public mismatchObserved;
 
     constructor() {
         oracle = new HashlockOracle();
@@ -133,6 +138,25 @@ contract HashlockOracleHandler is Test {
         }
     }
 
+    function _selector(
+        bytes memory reason
+    ) internal pure returns (bytes4 selector) {
+        // A revert without a 4-byte selector, or with the zero selector that stands for success, never matches an
+        // expected outcome.
+        if (reason.length < 4 || bytes4(reason) == bytes4(0)) return bytes4(0xffffffff);
+        selector = bytes4(reason);
+    }
+
+    function _observe(
+        bytes4 expected,
+        bytes4 observed
+    ) internal {
+        if (expected == observed || outcomeMismatch) return;
+        outcomeMismatch = true;
+        mismatchExpected = expected;
+        mismatchObserved = observed;
+    }
+
     // --- Actions --- //
 
     /// @notice Time passes. It only moves forward.
@@ -153,14 +177,25 @@ contract HashlockOracleHandler is Test {
         uint32 deadline = _deadline(order, deadlineSeed);
         bytes32 secret = rightSecret ? secretOf(order) : keccak256(abi.encode(secretOf(order), deadlineSeed));
 
+        // The outcome the model allows, decided before the call: success (0) or the error.
+        uint32 first = firstReveal[order];
+        bytes4 expected;
+        if (!rightSecret) {
+            expected = HashlockOracle.WrongSecret.selector;
+        } else if (first == 0 ? time == 0 || time > deadline : first > deadline) {
+            expected = HashlockOracle.FillDeadlinePassed.selector;
+        }
+
         uint32 before = revealedAt(order);
         try oracle.reveal(orderId(order), output(order), secret, deadline) {
+            _observe(expected, bytes4(0));
             if (!rightSecret) wrongSecretAccepted = true;
             ++fills;
             ++reveals[order];
             if (firstReveal[order] == 0) firstReveal[order] = uint32(time);
             ghostFill[order][deadline] = true;
-        } catch {
+        } catch (bytes memory reason) {
+            _observe(expected, _selector(reason));
             ++revertedReveals;
         }
         uint32 afterwards = revealedAt(order);
@@ -175,14 +210,22 @@ contract HashlockOracleHandler is Test {
         order = _bound(order, 0, NUM_ORDERS - 1);
         uint32 deadline = _deadline(order, deadlineSeed);
 
+        // The outcome the model allows, decided before the call: success (0) or the error.
+        uint32 first = firstReveal[order];
+        bytes4 expected;
+        if (time <= deadline) expected = HashlockOracle.FillDeadlineNotPassed.selector;
+        else if (first != 0 && first <= deadline) expected = HashlockOracle.AlreadyFilled.selector;
+
         uint32 before = revealedAt(order);
         try oracle.attestNotFilled(orderId(order), output(order), deadline) {
+            _observe(expected, bytes4(0));
             ++nonFills;
             if (!ghostNonFill[order][deadline]) {
                 ghostNonFill[order][deadline] = true;
                 revealedAtAtNonFill[order][deadline] = before;
             }
-        } catch {
+        } catch (bytes memory reason) {
+            _observe(expected, _selector(reason));
             ++revertedNonFills;
         }
         if (revealedAt(order) != before) revealedAtChanged = true;
@@ -282,7 +325,23 @@ contract HashlockOracleInvariantTest is Test {
         }
     }
 
+    /// @notice The oracle accepts exactly the calls the model allows, and refuses the others with the model's error.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 256
+    function invariant_oracle_accepts_exactly_the_allowed_calls() public view {
+        assertFalse(
+            handler.outcomeMismatch(),
+            string.concat(
+                "expected ",
+                vm.toString(abi.encodePacked(handler.mismatchExpected())),
+                ", observed ",
+                vm.toString(abi.encodePacked(handler.mismatchObserved()))
+            )
+        );
+    }
+
     function _checkInvariants() internal view {
+        invariant_oracle_accepts_exactly_the_allowed_calls();
         invariant_no_fill_by_deadline_and_non_fill_for_it();
         invariant_revealed_at_is_first_reveal();
         invariant_attestations_respect_reveal_time();

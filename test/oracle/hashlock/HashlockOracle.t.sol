@@ -196,8 +196,18 @@ contract HashlockOracleTest is Test {
 
         assertEq(_revealedAt(), START);
         _assertProven(_fillHash(FILLER, ORDER_ID, DEADLINE, output), true);
-        // The output hash and the fill description match the oracle's own encoding library.
-        assertEq(oracle.revealedAt(ORDER_ID, keccak256(RefEncodingLib.encodeMandateOutput(output))), START);
+        // Read storage directly, independently of the getters: `_attestations` is slot 0 and `revealedAt` slot 1.
+        bytes32 revealedAtSlot = keccak256(abi.encode(_outputHash(output), keccak256(abi.encode(ORDER_ID, uint256(1)))));
+        assertEq(uint256(vm.load(address(oracle), revealedAtSlot)), START);
+        bytes32 attestationSlot = keccak256(
+            abi.encode(
+                _fillHash(FILLER, ORDER_ID, DEADLINE, output),
+                keccak256(abi.encode(self, keccak256(abi.encode(self, keccak256(abi.encode(block.chainid, 0))))))
+            )
+        );
+        assertEq(uint256(vm.load(address(oracle), attestationSlot)), 1);
+        // The time is recorded for this output hash only.
+        assertEq(oracle.revealedAt(ORDER_ID, keccak256("another output")), 0);
     }
 
     /// @notice Nothing but the exact fill is attested: any change to the description or to the lookup misses it.
@@ -738,12 +748,24 @@ contract HashlockOracleTest is Test {
         uint256 t2 = t1 + _bound(dt, 0, 20);
         uint32[2] memory deadlines = [uint32(_bound(d1, 0, 40)), uint32(_bound(d2, 0, 40))];
 
-        vm.warp(t1);
-        if (firstIsReveal) _tryReveal(deadlines[0]);
-        else _tryAttestNotFilled(deadlines[0]);
-        vm.warp(t2);
-        if (secondIsReveal) _tryReveal(deadlines[1]);
-        else _tryAttestNotFilled(deadlines[1]);
+        // The model: the time of the first reveal, 0 if none.
+        uint256 modelRevealedAt;
+        uint256[2] memory times = [t1, t2];
+        bool[2] memory isReveal = [firstIsReveal, secondIsReveal];
+        for (uint256 k; k < 2; ++k) {
+            vm.warp(times[k]);
+            uint32 d = deadlines[k];
+            bool expected;
+            if (isReveal[k]) {
+                expected = modelRevealedAt == 0 ? times[k] != 0 && times[k] <= d : modelRevealedAt <= d;
+                assertEq(_tryReveal(d), expected, "reveal outcome");
+                if (expected && modelRevealedAt == 0) modelRevealedAt = times[k];
+            } else {
+                expected = times[k] > d && (modelRevealedAt == 0 || modelRevealedAt > d);
+                assertEq(_tryAttestNotFilled(d), expected, "non-fill outcome");
+            }
+        }
+        assertEq(_revealedAt(), modelRevealedAt);
 
         MandateOutput memory output = _output();
         uint32 revealed = _revealedAt();
@@ -774,6 +796,15 @@ contract HashlockOracleTest is Test {
         vm.warp(DEADLINE + 1);
         _reveal(DEADLINE + 1 hours);
         vm.snapshotGasLastCall("oracle", "hashlockRevealAgain");
+    }
+
+    /// @dev A second reveal for the same deadline: it attests nothing new and changes nothing.
+    /// forge-config: default.isolate = true
+    function test_reveal_noop_gas() external {
+        _reveal(DEADLINE);
+        vm.warp(START + 10);
+        _reveal(DEADLINE);
+        vm.snapshotGasLastCall("oracle", "hashlockRevealNoop");
     }
 
     /// forge-config: default.isolate = true

@@ -12,14 +12,14 @@ import { AllowOpenType } from "../../src/input/types/AllowOpenType.sol";
 import { MandateOutput } from "../../src/input/types/MandateOutputType.sol";
 import { StandardOrder } from "../../src/input/types/StandardOrderType.sol";
 import { HashlockOracle } from "../../src/integrations/oracles/hashlock/HashlockOracle.sol";
-import { MandateOutputEncodingLib } from "../../src/libs/MandateOutputEncodingLib.sol";
 import { OutputVerificationLib } from "../../src/libs/OutputVerificationLib.sol";
 import { BaseInputOracle } from "../../src/oracles/BaseInputOracle.sol";
 import { Errors } from "openzeppelin/utils/Errors.sol";
 
-import { HashlockBatcher, HashlockRejectingERC20 } from "../mocks/HashlockSwapMocks.sol";
+import { HashlockBatcher, HashlockRecordingBatcher, HashlockRejectingERC20 } from "../mocks/HashlockSwapMocks.sol";
 import { HooklessNoNativeReceiver } from "../mocks/HooklessEscrowMocks.sol";
 import { MockERC20 } from "../mocks/MockERC20.sol";
+import { RefEncodingLib } from "../util/RefEncodingLib.sol";
 
 /// @dev The finalise of HooklessInputSettlerEscrow without `destination` and `call`, for abi.encodeCall: the escrow
 /// overloads `finalise`.
@@ -59,7 +59,7 @@ contract HashlockSwapEscrowTest is Test {
     HooklessInputSettlerEscrow escrow;
     HashlockOracle oracle;
     MockERC20 token;
-    HashlockBatcher batcher;
+    HashlockRecordingBatcher batcher;
 
     address user = makeAddr("user");
     address solver;
@@ -77,7 +77,7 @@ contract HashlockSwapEscrowTest is Test {
         escrow = new HooklessInputSettlerEscrow(address(0));
         oracle = new HashlockOracle();
         token = new MockERC20("Mock ERC20", "MOCK", 18);
-        batcher = new HashlockBatcher();
+        batcher = new HashlockRecordingBatcher();
 
         fillDeadline = START + FILL_WINDOW;
         expires = fillDeadline + EXPIRY_DELAY;
@@ -204,10 +204,21 @@ contract HashlockSwapEscrowTest is Test {
         solveParams[0] = InputSettlerBase.SolveParams({ timestamp: timestamp, solver: _id(filler) });
     }
 
+    /// @dev Expected hashes are computed with RefEncodingLib, independently of the encoding library the oracle and
+    /// the escrow use.
     function _outputHash(
         MandateOutput memory output
     ) internal pure returns (bytes32) {
-        return MandateOutputEncodingLib.getMandateOutputHashMemory(output);
+        return keccak256(RefEncodingLib.encodeMandateOutput(output));
+    }
+
+    function _fillHash(
+        address filler,
+        bytes32 orderId,
+        uint32 timestamp,
+        MandateOutput memory output
+    ) internal pure returns (bytes32) {
+        return keccak256(RefEncodingLib.encodeFillDescription(_id(filler), orderId, timestamp, output));
     }
 
     function _isFillAttested(
@@ -219,12 +230,7 @@ contract HashlockSwapEscrowTest is Test {
     ) internal view returns (bool) {
         MandateOutput memory output = order.outputs[index];
         bytes32 orderId = _orderIdOn(order);
-        return o.isProven(
-            block.chainid,
-            output.oracle,
-            output.settler,
-            MandateOutputEncodingLib.hashFillDescriptionMemory(_id(filler), orderId, timestamp, output)
-        );
+        return o.isProven(block.chainid, output.oracle, output.settler, _fillHash(filler, orderId, timestamp, output));
     }
 
     /// @dev The order id an escrow of this suite gives `order`: the escrow is part of it.
@@ -303,12 +309,34 @@ contract HashlockSwapEscrowTest is Test {
         return _nonFillBatch(escrow, oracle, order, 0);
     }
 
-    /// @dev The relayer sends one transaction.
+    /// @dev The relayer sends one transaction. The calls are built by the caller, before the prank: building them
+    /// calls the escrow for the order id, which would spend the prank. The batcher records who called it.
     function _send(
         IMulticall3.Call[] memory calls
     ) internal {
         vm.prank(relayer);
         batcher.aggregate(calls);
+        assertEq(batcher.lastSender(), relayer, "sender");
+    }
+
+    /// @dev The relayer tries one transaction. Returns whether it landed.
+    function _trySend(
+        IMulticall3.Call[] memory calls
+    ) internal returns (bool landed) {
+        vm.prank(relayer);
+        try batcher.aggregate(calls) {
+            landed = true;
+            assertEq(batcher.lastSender(), relayer, "sender");
+        } catch { }
+    }
+
+    /// @dev The relayer sends one transaction through aggregate3 and gets the result of each call.
+    function _send3(
+        IMulticall3.Call3[] memory calls
+    ) internal returns (IMulticall3.Result[] memory results) {
+        vm.prank(relayer);
+        results = batcher.aggregate3(calls);
+        assertEq(batcher.lastSender(), relayer, "sender");
     }
 
     /// @dev The relayer's transaction reverts with `err`. The calls are built before the revert is expected: building
@@ -805,8 +833,9 @@ contract HashlockSwapEscrowTest is Test {
         assertEq(address(escrow).balance, AMOUNT);
 
         vm.deal(stranger, AMOUNT);
+        uint256 purchaseExpiry = vm.getBlockTimestamp();
         vm.prank(stranger);
-        escrow.purchaseOrder{ value: AMOUNT }(order, _id(solver), noReceiver, vm.getBlockTimestamp());
+        escrow.purchaseOrder{ value: AMOUNT }(order, _id(solver), noReceiver, purchaseExpiry);
         assertEq(solver.balance, AMOUNT);
 
         vm.warp(START + 10 minutes);
@@ -822,6 +851,107 @@ contract HashlockSwapEscrowTest is Test {
         assertEq(solver.balance, AMOUNT, "solver paid by the buyer");
         assertEq(stranger.balance, 0, "buyer");
         assertEq(noReceiver.balance, 0, "purchaser");
+        assertEq(address(escrow).balance, 0, "escrow");
+    }
+
+    /// @dev The batch the spec recommends: the reveal must succeed and the finalise may fail, as Multicall3's
+    /// aggregate3 with `allowFailure` on the finalise only. A late reveal still reverts the whole transaction.
+    function _revealThenTryFinalise(
+        StandardOrder memory order
+    ) internal view returns (IMulticall3.Call3[] memory calls) {
+        IMulticall3.Call[] memory paid = _paidBatch(order);
+        calls = new IMulticall3.Call3[](2);
+        calls[0] = IMulticall3.Call3({ target: paid[0].target, allowFailure: false, callData: paid[0].callData });
+        calls[1] = IMulticall3.Call3({ target: paid[1].target, allowFailure: true, callData: paid[1].callData });
+    }
+
+    /// @dev The reveal lands and the finalise fails in the same successful transaction: a purchaser that rejects the
+    /// token cannot be paid. The receipt succeeds, so a client has to read the finalise result or the order status.
+    /// The reveal is recorded, the order stays Deposited and cannot be refunded early. Once the purchaser can receive
+    /// the token again, anyone finalises it.
+    function test_reveal_must_succeed_batch_records_the_reveal_when_finalise_fails_and_settles_later() external {
+        HashlockRejectingERC20 rejecting = new HashlockRejectingERC20();
+        token = rejecting;
+        StandardOrder memory order = _order(_output(oracle, _hashlock(SECRET), solver));
+        order.inputs[0][0] = uint256(uint160(address(rejecting)));
+        bytes32 orderId = _open(order);
+        _purchase(escrow, order, purchaser, purchaser);
+        rejecting.setRejected(purchaser);
+
+        vm.warp(START + 10 minutes);
+        IMulticall3.Result[] memory results = _send3(_revealThenTryFinalise(order));
+        assertEq(results.length, 2);
+        assertTrue(results[0].success, "reveal");
+        assertEq(results[0].returnData.length, 0);
+        assertFalse(results[1].success, "finalise");
+        assertEq(results[1].returnData, abi.encodeWithSelector(HashlockRejectingERC20.Rejected.selector, purchaser));
+        assertEq(oracle.revealedAt(orderId, _outputHash(order.outputs[0])), START + 10 minutes);
+        assertTrue(_isFillAttested(oracle, order, 0, solver, fillDeadline));
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+        assertEq(rejecting.balanceOf(address(escrow)), AMOUNT);
+
+        vm.warp(uint256(fillDeadline) + 1);
+        _sendReverts(_nonFillBatch(order), HashlockOracle.AlreadyFilled.selector);
+        vm.expectRevert(BaseInputOracle.NotProven.selector);
+        escrow.refundOnNonFill(order, 0);
+
+        rejecting.setRejected(address(0));
+        vm.prank(stranger);
+        escrow.finalise(order, _solveParams(fillDeadline, solver));
+
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Claimed);
+        assertEq(rejecting.balanceOf(purchaser), AMOUNT, "purchaser");
+        assertEq(rejecting.balanceOf(solver), AMOUNT, "solver paid by the purchaser");
+        assertEq(rejecting.balanceOf(user), 0, "user");
+        assertEq(rejecting.balanceOf(relayer), 0, "relayer");
+        assertEq(rejecting.balanceOf(stranger), 0, "stranger");
+        assertEq(rejecting.balanceOf(address(escrow)), 0, "escrow");
+        assertEq(rejecting.totalSupply(), 2 * AMOUNT);
+    }
+
+    /// @dev The same batch with a purchaser that can never receive native value: the reveal is recorded, the early
+    /// refund is blocked, and the order is refunded to the user after expiry.
+    function test_reveal_must_succeed_batch_with_a_purchaser_that_never_receives_is_refunded_after_expiry() external {
+        address noReceiver = address(new HooklessNoNativeReceiver());
+        StandardOrder memory order = _order(_output(oracle, _hashlock(SECRET), solver));
+        order.inputs[0][0] = 0;
+        bytes32 orderId = _open(order);
+        vm.deal(stranger, AMOUNT);
+        uint256 purchaseExpiry = vm.getBlockTimestamp();
+        vm.prank(stranger);
+        escrow.purchaseOrder{ value: AMOUNT }(order, _id(solver), noReceiver, purchaseExpiry);
+
+        // A batch whose reveal is late reverts as a whole, whatever the finalise does.
+        uint256 beforeReveal = vm.snapshotState();
+        vm.warp(uint256(fillDeadline) + 1);
+        IMulticall3.Call3[] memory late = _revealThenTryFinalise(order);
+        vm.expectRevert(HashlockOracle.FillDeadlinePassed.selector);
+        vm.prank(relayer);
+        batcher.aggregate3(late);
+        vm.revertToState(beforeReveal);
+
+        vm.warp(START + 10 minutes);
+        IMulticall3.Result[] memory results = _send3(_revealThenTryFinalise(order));
+        assertTrue(results[0].success, "reveal");
+        assertFalse(results[1].success, "finalise");
+        assertEq(results[1].returnData, abi.encodeWithSelector(Errors.FailedCall.selector));
+        assertEq(oracle.revealedAt(orderId, _outputHash(order.outputs[0])), START + 10 minutes);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Deposited);
+
+        vm.warp(uint256(fillDeadline) + 1);
+        _sendReverts(_nonFillBatch(order), HashlockOracle.AlreadyFilled.selector);
+        vm.expectRevert(Errors.FailedCall.selector);
+        escrow.finalise(order, _solveParams(fillDeadline, solver));
+
+        vm.warp(uint256(expires) + 1);
+        vm.prank(stranger);
+        escrow.refund(order);
+        _assertStatus(order, InputSettlerEscrow.OrderStatus.Refunded);
+        assertEq(user.balance, AMOUNT, "user refunded");
+        assertEq(solver.balance, AMOUNT, "solver paid by the buyer");
+        assertEq(stranger.balance, 0, "buyer");
+        assertEq(noReceiver.balance, 0, "purchaser");
+        assertEq(relayer.balance, 0, "relayer");
         assertEq(address(escrow).balance, 0, "escrow");
     }
 
@@ -944,8 +1074,10 @@ contract HashlockSwapEscrowTest is Test {
             }
         }
 
+        IMulticall3.Call[] memory calls = _paidBatch(escrow, oracle, otherOrder, published, otherFiller);
         vm.prank(stranger);
-        batcher.aggregate(_paidBatch(escrow, oracle, otherOrder, published, otherFiller));
+        batcher.aggregate(calls);
+        assertEq(batcher.lastSender(), stranger, "sender");
         assertEq(oracle.revealedAt(otherOrderId, _outputHash(otherOrder.outputs[0])), START + 10 minutes);
         assertEq(token.balanceOf(solver), AMOUNT);
         assertEq(token.balanceOf(otherFiller), AMOUNT);
@@ -1218,10 +1350,7 @@ contract HashlockSwapEscrowTest is Test {
             // Neither the mutated output under the real order id nor the mutated order is proven.
             assertFalse(
                 oracle.isProven(
-                    block.chainid,
-                    output.oracle,
-                    output.settler,
-                    MandateOutputEncodingLib.hashFillDescriptionMemory(_id(solver), orderId, fillDeadline, mutated[i])
+                    block.chainid, output.oracle, output.settler, _fillHash(solver, orderId, fillDeadline, mutated[i])
                 )
             );
             assertFalse(_isFillAttested(oracle, mutatedOrder, 0, solver, fillDeadline));
@@ -1240,8 +1369,9 @@ contract HashlockSwapEscrowTest is Test {
     /**
      * @dev For any inputs, deadlines, time of an early reveal or none, and time of settlement: the paid batch
      * finalises to the filler iff the first reveal is at or before the fill deadline; the non-fill batch refunds the
-     * user early iff the fill deadline has passed with no reveal by it. Exactly one of the two is possible, and once
-     * one has landed the other cannot.
+     * user early iff the fill deadline has passed with no reveal by it. The expectation is computed before any
+     * settlement call. Each batch is tried from the same state: exactly one of them lands, and once one has landed the
+     * other cannot.
      */
     /// forge-config: default.fuzz.runs = 1000
     function test_a_leg_has_exactly_one_outcome_decided_by_the_time_of_the_first_reveal(
@@ -1255,65 +1385,78 @@ contract HashlockSwapEscrowTest is Test {
         amount = bound(amount, 1, 1e36);
         fillDeadline = START + uint32(bound(fillWindow, 1, 30 days));
         expires = fillDeadline + uint32(bound(expiryDelay, 0, 30 days));
+        StandardOrder memory order = _fuzzOrder(amount);
+        _open(order);
+
+        bool timelyReveal = revealEarly && _revealAt(order, START + bound(revealDelay, 0, 60 days));
+        vm.warp(vm.getBlockTimestamp() + bound(settleDelay, 0, 60 days));
+
+        // The model, before any settlement call.
+        bool expectPaid = timelyReveal || vm.getBlockTimestamp() <= fillDeadline;
+        bool expectRefund = vm.getBlockTimestamp() > fillDeadline && !timelyReveal;
+
+        uint256 snapshot = vm.snapshotState();
+        bool paid = _tryPaidThenNonFill(order, amount);
+        vm.revertToState(snapshot);
+        bool refunded = _tryNonFillThenPaid(order, amount);
+
+        assertEq(paid, expectPaid, "paid");
+        assertEq(refunded, expectRefund, "refunded");
+        assertTrue(paid != refunded, "exactly one outcome landed");
+    }
+
+    function _fuzzOrder(
+        uint256 amount
+    ) internal view returns (StandardOrder memory) {
         MandateOutput[] memory outputs = new MandateOutput[](1);
         outputs[0] = _output(oracle, _hashlock(SECRET), solver);
-        StandardOrder memory order = _order(user, uint256(uint160(address(token))), amount, address(oracle), outputs);
-        bytes32 orderId = _open(order);
+        return _order(user, uint256(uint160(address(token))), amount, address(oracle), outputs);
+    }
 
-        uint256 time = START;
-        bool timelyReveal;
-        if (revealEarly) {
-            time += bound(revealDelay, 0, 60 days);
-            vm.warp(time);
-            vm.prank(stranger);
-            try oracle.reveal(orderId, order.outputs[0], SECRET, fillDeadline) {
-                timelyReveal = true;
-            } catch { }
-            assertEq(timelyReveal, time <= fillDeadline, "early reveal");
-        }
-        time += bound(settleDelay, 0, 60 days);
+    /// @dev A stranger reveals at `time` for the order's deadline. Returns whether the reveal landed, which it must
+    /// iff it is in time.
+    function _revealAt(
+        StandardOrder memory order,
+        uint256 time
+    ) internal returns (bool landed) {
         vm.warp(time);
-
-        bool expectPaid = timelyReveal || time <= fillDeadline;
-        bool expectRefund = time > fillDeadline && !timelyReveal;
-        assertTrue(expectPaid != expectRefund, "exactly one outcome");
-        uint256 snapshot = vm.snapshotState();
-
-        bool paid;
-        vm.prank(relayer);
-        try batcher.aggregate(_paidBatch(order)) {
-            paid = true;
+        bytes32 orderId = escrow.orderIdentifier(order);
+        MandateOutput memory output = order.outputs[0];
+        vm.prank(stranger);
+        try oracle.reveal(orderId, output, SECRET, fillDeadline) {
+            landed = true;
         } catch { }
-        assertEq(paid, expectPaid, "paid");
-        if (paid) {
-            assertEq(token.balanceOf(solver), amount);
-            assertEq(token.balanceOf(address(escrow)), 0);
-            vm.prank(relayer);
-            try batcher.aggregate(_nonFillBatch(order)) {
-                fail("refunded after paid");
-            } catch { }
-            if (time > expires) {
-                vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
-                escrow.refund(order);
-            }
-        }
+        assertEq(landed, time <= fillDeadline, "early reveal");
+    }
 
-        vm.revertToState(snapshot);
-        bool refunded;
-        vm.prank(relayer);
-        try batcher.aggregate(_nonFillBatch(order)) {
-            refunded = true;
-        } catch { }
-        assertEq(refunded, expectRefund, "refunded");
-        if (refunded) {
-            assertEq(token.balanceOf(user), amount);
-            assertEq(token.balanceOf(address(escrow)), 0);
-            vm.prank(relayer);
-            try batcher.aggregate(_paidBatch(order)) {
-                fail("paid after refunded");
-            } catch { }
+    /// @dev Tries the paid batch; if it lands, the filler holds the inputs and neither refund can follow.
+    function _tryPaidThenNonFill(
+        StandardOrder memory order,
+        uint256 amount
+    ) internal returns (bool paid) {
+        paid = _trySend(_paidBatch(order));
+        if (!paid) return paid;
+        assertEq(token.balanceOf(solver), amount, "solver");
+        assertEq(token.balanceOf(address(escrow)), 0, "escrow");
+        assertFalse(_trySend(_nonFillBatch(order)), "refunded after paid");
+        if (vm.getBlockTimestamp() > expires) {
+            vm.expectRevert(InputSettlerEscrow.InvalidOrderStatus.selector);
+            escrow.refund(order);
         }
-        assertEq(token.balanceOf(relayer), 0);
+        assertEq(token.balanceOf(relayer), 0, "relayer");
+    }
+
+    /// @dev Tries the non-fill batch; if it lands, the user holds the inputs and the paid batch cannot follow.
+    function _tryNonFillThenPaid(
+        StandardOrder memory order,
+        uint256 amount
+    ) internal returns (bool refunded) {
+        refunded = _trySend(_nonFillBatch(order));
+        if (!refunded) return refunded;
+        assertEq(token.balanceOf(user), amount, "user");
+        assertEq(token.balanceOf(address(escrow)), 0, "escrow");
+        assertFalse(_trySend(_paidBatch(order)), "paid after refunded");
+        assertEq(token.balanceOf(relayer), 0, "relayer");
     }
 
     // --- 15. Gas --- //
@@ -1324,8 +1467,10 @@ contract HashlockSwapEscrowTest is Test {
         _open(order);
         IMulticall3.Call[] memory calls = _paidBatch(order);
         vm.warp(START + 10 minutes);
+        // The plain batcher, which records nothing, as Multicall3.
+        HashlockBatcher plain = new HashlockBatcher();
         vm.prank(relayer);
-        batcher.aggregate(calls);
+        plain.aggregate(calls);
         vm.snapshotGasLastCall("oracle", "hashlockRevealAndFinaliseBatch");
     }
 
@@ -1335,8 +1480,10 @@ contract HashlockSwapEscrowTest is Test {
         _open(order);
         IMulticall3.Call[] memory calls = _nonFillBatch(order);
         vm.warp(uint256(fillDeadline) + 1);
+        // The plain batcher, which records nothing, as Multicall3.
+        HashlockBatcher plain = new HashlockBatcher();
         vm.prank(relayer);
-        batcher.aggregate(calls);
+        plain.aggregate(calls);
         vm.snapshotGasLastCall("oracle", "hashlockNonFillAndRefundBatch");
     }
 }

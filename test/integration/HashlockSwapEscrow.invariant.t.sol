@@ -11,10 +11,10 @@ import { HooklessInputSettlerEscrow } from "../../src/input/hookless/HooklessInp
 import { MandateOutput } from "../../src/input/types/MandateOutputType.sol";
 import { StandardOrder } from "../../src/input/types/StandardOrderType.sol";
 import { HashlockOracle } from "../../src/integrations/oracles/hashlock/HashlockOracle.sol";
-import { MandateOutputEncodingLib } from "../../src/libs/MandateOutputEncodingLib.sol";
 
-import { HashlockBatcher } from "../mocks/HashlockSwapMocks.sol";
+import { HashlockRecordingBatcher } from "../mocks/HashlockSwapMocks.sol";
 import { MockERC20 } from "../mocks/MockERC20.sol";
+import { RefEncodingLib } from "../util/RefEncodingLib.sol";
 
 /// @dev The finalise of HooklessInputSettlerEscrow without `destination` and `call`, for abi.encodeCall.
 interface IHooklessFinaliseInvariant {
@@ -31,10 +31,14 @@ interface IHooklessFinaliseInvariant {
  * invariant compares the two.
  */
 contract HashlockSwapEscrowHandler is CommonBase {
+    /// @notice Set if a batch was ever sent by someone other than the chosen actor. It is a flag and not a revert: the
+    /// invariant run tolerates handler reverts, so a revert here would be dropped.
+    bool public senderMismatch;
+
     HooklessInputSettlerEscrow immutable ESCROW;
     HashlockOracle immutable ORACLE;
     MockERC20 immutable TOKEN;
-    HashlockBatcher immutable BATCHER;
+    HashlockRecordingBatcher immutable BATCHER;
 
     bytes[] encodedOrders;
     /// @dev The secret of the output of each order and the filler its context credits.
@@ -63,7 +67,7 @@ contract HashlockSwapEscrowHandler is CommonBase {
         HooklessInputSettlerEscrow escrow,
         HashlockOracle oracle,
         MockERC20 token,
-        HashlockBatcher batcher,
+        HashlockRecordingBatcher batcher,
         uint256 startTime
     ) {
         ESCROW = escrow;
@@ -230,8 +234,10 @@ contract HashlockSwapEscrowHandler is CommonBase {
                 IHooklessFinaliseInvariant.finalise, (order, _solveParams(order.fillDeadline, fillers[index]))
             )
         });
-        vm.prank(_actor(callerSeed));
+        address caller = _actor(callerSeed);
+        vm.prank(caller);
         try BATCHER.aggregate(calls) {
+            if (BATCHER.lastSender() != caller) senderMismatch = true;
             _count("revealAndFinalise");
             _revealed(index);
             _finalised(index, fillers[index]);
@@ -263,8 +269,10 @@ contract HashlockSwapEscrowHandler is CommonBase {
         uint256 index = orderSeed % numOrders();
         StandardOrder memory order = getOrder(index);
         if (attestFirst) {
+            // The order id is read before the prank: reading it is a call, which would spend the prank.
+            bytes32 orderId = ESCROW.orderIdentifier(order);
             vm.prank(_actor(callerSeed));
-            try ORACLE.attestNotFilled(ESCROW.orderIdentifier(order), order.outputs[0], order.fillDeadline) {
+            try ORACLE.attestNotFilled(orderId, order.outputs[0], order.fillDeadline) {
                 _count("attestNotFilled");
             } catch { }
         }
@@ -319,8 +327,9 @@ contract HashlockSwapEscrowHandler is CommonBase {
         StandardOrder memory order = getOrder(index);
         bytes32 secret = secrets[rightSecret ? index : (index + 1) % numOrders()];
         uint32 deadline = atOrderDeadline ? order.fillDeadline : anyDeadline;
+        bytes32 orderId = ESCROW.orderIdentifier(order);
         vm.prank(_actor(callerSeed));
-        try ORACLE.reveal(ESCROW.orderIdentifier(order), order.outputs[0], secret, deadline) {
+        try ORACLE.reveal(orderId, order.outputs[0], secret, deadline) {
             _count(atOrderDeadline ? bytes32("reveal") : bytes32("revealOtherDeadline"));
             _revealed(index);
         } catch { }
@@ -336,8 +345,9 @@ contract HashlockSwapEscrowHandler is CommonBase {
         vm.warp(time);
         StandardOrder memory order = getOrder(orderSeed % numOrders());
         uint32 deadline = atOrderDeadline ? order.fillDeadline : anyDeadline;
+        bytes32 orderId = ESCROW.orderIdentifier(order);
         vm.prank(_actor(callerSeed));
-        try ORACLE.attestNotFilled(ESCROW.orderIdentifier(order), order.outputs[0], deadline) {
+        try ORACLE.attestNotFilled(orderId, order.outputs[0], deadline) {
             _count(atOrderDeadline ? bytes32("attestNotFilled") : bytes32("attestOtherDeadline"));
         } catch { }
     }
@@ -367,7 +377,7 @@ contract HashlockSwapEscrowInvariantTest is Test {
         escrow = new HooklessInputSettlerEscrow(address(0));
         oracle = new HashlockOracle();
         token = new MockERC20("Mock ERC20", "MOCK", 18);
-        handler = new HashlockSwapEscrowHandler(escrow, oracle, token, new HashlockBatcher(), START);
+        handler = new HashlockSwapEscrowHandler(escrow, oracle, token, new HashlockRecordingBatcher(), START);
         for (uint256 i; i < actors.length; ++i) {
             handler.addActor(actors[i]);
         }
@@ -451,6 +461,7 @@ contract HashlockSwapEscrowInvariantTest is Test {
     /// forge-config: default.invariant.runs = 48
     /// forge-config: default.invariant.depth = 192
     function invariant_escrow_pays_each_leg_once_to_the_filler_after_a_timely_reveal_or_back_to_the_user() public view {
+        assertFalse(handler.senderMismatch(), "batch not sent by the actor");
         uint256 escrowed;
         for (uint256 i; i < NUM_ORDERS; ++i) {
             StandardOrder memory order = handler.getOrder(i);
@@ -458,7 +469,7 @@ contract HashlockSwapEscrowInvariantTest is Test {
             uint256 firstReveal = handler.firstReveal(i);
             bool timelyReveal = firstReveal != 0 && firstReveal <= order.fillDeadline;
             assertEq(
-                oracle.revealedAt(orderId, MandateOutputEncodingLib.getMandateOutputHashMemory(order.outputs[0])),
+                oracle.revealedAt(orderId, keccak256(RefEncodingLib.encodeMandateOutput(order.outputs[0]))),
                 firstReveal,
                 "revealedAt"
             );
