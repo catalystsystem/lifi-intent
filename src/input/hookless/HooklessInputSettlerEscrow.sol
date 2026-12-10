@@ -27,6 +27,8 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  * - Anyone can purchase an order without a signature. The purchaser pays the inputs: the solver is paid them less the
  * purchase fee, which goes to the owner. The fee is set by the owner and bounded by MAX_PURCHASE_FEE. The signed
  * `purchaseOrder` of InputSettlerEscrow reverts.
+ * - `finaliseWithSignature` is not overridden: with a signature of the order owner anyone can finalise to the
+ * destination the owner signed, with a callback.
  * - EIP-712 domain "OIFHooklessEscrow".
  *
  * @dev
@@ -109,6 +111,14 @@ contract HooklessInputSettlerEscrow is InputSettlerEscrow, PurchaseFee {
 
         _finalise(order, orderId, solveParams[0].solver, orderOwner);
     }
+
+    // `finaliseWithSignature` of InputSettlerEscrow is inherited and not overridden. With a signature of the order
+    // owner anyone finalises the order to the destination the owner signed, which need not be the owner, and
+    // `orderFinalised` is called on that destination if the owner signed a call. The fills have to be proven as for
+    // `finalise`. The signature covers the order id, the destination and the call under this settler's EIP-712
+    // domain. It carries no expiry and no nonce: it can be used until the order is finalised or refunded, or is
+    // purchased from its signer, which makes the purchaser the order owner. An owner that is a contract is asked
+    // through ERC-1271 when the signature is submitted.
 
     // --- Purchase Order --- //
 

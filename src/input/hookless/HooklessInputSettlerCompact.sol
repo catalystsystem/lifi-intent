@@ -29,6 +29,9 @@ import { PurchaseFee } from "./PurchaseFee.sol";
  * - Anyone can purchase an order without a signature. The purchaser pays the inputs: the solver is paid them less the
  * purchase fee, which goes to the owner. The fee is set by the owner and bounded by MAX_PURCHASE_FEE. The signed
  * `purchaseOrder` of InputSettlerCompact reverts.
+ * - `finaliseWithSignature` is not overridden: with a signature of the order owner anyone can finalise to the
+ * destination the owner signed, with a callback. If The Compact transfers the resource lock to a destination without
+ * a lock tag, it reverts unless the caller is that destination.
  * - EIP-712 domain "OIFHooklessCompact".
  *
  * @dev
@@ -58,7 +61,8 @@ contract HooklessInputSettlerCompact is InputSettlerCompact, PurchaseFee {
     error DestinationNotOrderOwner(bytes32 orderOwner, bytes32 destination);
     /// @dev Orders are purchased without a signature, through the other `purchaseOrder`.
     error SignedPurchaseNotSupported();
-    /// @dev A token could not be withdrawn to the order owner. Only the owner can accept the resource lock instead.
+    /// @dev A token could not be withdrawn to the address that is paid. Only that address, as the caller, can accept
+    /// the resource lock instead.
     error WithdrawalFailed();
 
     constructor(
@@ -125,11 +129,23 @@ contract HooklessInputSettlerCompact is InputSettlerCompact, PurchaseFee {
         _finalise(order, signatures, orderId, solveParams[0].solver, orderOwner);
     }
 
+    // `finaliseWithSignature` of InputSettlerCompact is inherited and not overridden. With a signature of the order
+    // owner anyone finalises the order to the destination the owner signed, which need not be the owner, and
+    // `orderFinalised` is called on that destination if the owner signed a call. The fills have to be proven and The
+    // Compact has to accept the claim as for `finalise`. The signature covers the order id, the destination and the
+    // call under this settler's EIP-712 domain. It carries no expiry and no nonce: it can be used until the order is
+    // finalised or expires, or is purchased from its signer, which makes the purchaser the order owner. An owner that
+    // is a contract is asked through ERC-1271 when the signature is submitted.
+    // The check of `_finalise` below is keyed to the address that is paid: on this path the signed destination, not
+    // the order owner. If The Compact transfers the resource lock to a destination without a lock tag, the call
+    // reverts unless the caller is that destination. Being the order owner does not exempt a caller.
+
     /**
      * @notice Claims the order to `destination` as InputSettlerCompact does. If The Compact pays any input as the
-     * resource lock where a withdrawal was asked for, reverts unless the caller is the order owner.
-     * @dev A withdrawal leaves the owner's balance of a lock unchanged, or lowers it by the claimed amount for an owner
-     * that is the sponsor. The fallback transfers the lock to the owner and leaves it higher than that.
+     * resource lock where a withdrawal was asked for, reverts unless the caller is the address that is paid: the order
+     * owner in `finalise`, the signed destination in `finaliseWithSignature`.
+     * @dev A withdrawal leaves the payee's balance of a lock unchanged, or lowers it by the claimed amount for a payee
+     * that is the sponsor. The fallback transfers the lock to the payee and leaves it higher than that.
      */
     function _finalise(
         StandardOrder calldata order,
