@@ -10,15 +10,17 @@ import { MockERC20 } from "../../mocks/MockERC20.sol";
 import { InputSettlerCompactTestBase } from "../compact/InputSettlerCompact.base.t.sol";
 
 /// @dev `solver` is `order.user`, the sponsor: it deposits and signs. `recipient` is who the input oracle credits for
-/// the fill of the order's output, the solver in the settler's terms, and is paid the input. `other` and `caller` are
-/// unrelated to the order. `feeOwner` owns the settler and is paid the purchase fee. `alwaysYesOracle` attests every
-/// fill for every solver.
+/// the fill of the order's output, the solver in the settler's terms, and is paid the input. `target` is where
+/// `recipient` signs an order to be finalised to. `other` and `caller` are unrelated to the order. `feeOwner` owns the
+/// settler and is paid the purchase fee. `alwaysYesOracle` attests every fill for every solver.
 contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
     event Finalised(bytes32 indexed orderId, bytes32 solver, bytes32 destination);
 
     bytes32 constant BATCH_COMPACT_MANDATE_TYPEHASH = keccak256(
         "BatchCompact(address arbiter,address sponsor,uint256 nonce,uint256 expires,Lock[] commitments,Mandate mandate)Lock(bytes12 lockTag,address token,uint256 amount)Mandate(uint32 fillDeadline,address inputOracle,MandateOutput[] outputs)MandateOutput(bytes32 oracle,bytes32 settler,uint256 chainId,bytes32 token,uint256 amount,bytes32 recipient,bytes callbackData,bytes context)"
     );
+
+    bytes32 constant ALLOW_OPEN_TYPEHASH = keccak256("AllowOpen(bytes32 orderId,bytes32 destination,bytes call)");
 
     /// @dev 0xBC in the 20th byte from the right, then 1 confirmation and P2WPKH in the last 2 bytes.
     bytes32 constant BITCOIN_TOKEN = 0x000000000000000000000000BC00000000000000000000000000000000000103;
@@ -32,17 +34,21 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
     HooklessInputSettlerCompact hookless;
 
     address recipient = makeAddr("recipient");
+    address target = makeAddr("target");
     address other = makeAddr("other");
     address caller = makeAddr("caller");
     address feeOwner = makeAddr("feeOwner");
     bytes32 recipientId = bytes32(uint256(uint160(recipient)));
+    bytes32 targetId = bytes32(uint256(uint160(target)));
     bytes32 otherId = bytes32(uint256(uint160(other)));
+    uint256 recipientKey;
 
     function setUp() public virtual override {
         super.setUp();
         vm.warp(NOW);
 
         hookless = new HooklessInputSettlerCompact(address(theCompact), feeOwner);
+        (, recipientKey) = makeAddrAndKey("recipient");
     }
 
     // --- Orders --- //
@@ -165,6 +171,31 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
         return _solveParams(recipientId, timestamp);
     }
 
+    /// @dev Signature of `privateKey` that allows `orderId` to be finalised to `destinationId` with `call`, under
+    /// `domainSeparator`.
+    function _allowOpen(
+        uint256 privateKey,
+        bytes32 domainSeparator,
+        bytes32 orderId,
+        bytes32 destinationId,
+        bytes memory call
+    ) internal pure returns (bytes memory) {
+        bytes32 structHash = keccak256(abi.encode(ALLOW_OPEN_TYPEHASH, orderId, destinationId, keccak256(call)));
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(privateKey, keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash)));
+        return bytes.concat(r, s, bytes1(v));
+    }
+
+    /// @dev Signature of `recipient` for the hookless settler.
+    function _allowOpen(
+        StandardOrder memory order,
+        bytes32 destinationId,
+        bytes memory call
+    ) internal view returns (bytes memory) {
+        return
+            _allowOpen(recipientKey, hookless.DOMAIN_SEPARATOR(), hookless.orderIdentifier(order), destinationId, call);
+    }
+
     // --- Actions --- //
 
     /// @dev Finalises as `caller` to `solverId` as the solver of the fill.
@@ -175,6 +206,33 @@ contract HooklessInputSettlerCompactTestBase is InputSettlerCompactTestBase {
         bytes memory signatures = _signatures(order);
         vm.prank(caller);
         hookless.finalise(order, signatures, _solveParams(solverId, NOW), solverId, hex"");
+    }
+
+    /// @dev `account` submits `ownerSignature` for an order whose fill is attested with `solverId` as its solver.
+    function _finaliseWithSignature(
+        address account,
+        StandardOrder memory order,
+        bytes32 solverId,
+        bytes32 destinationId,
+        bytes memory call,
+        bytes memory ownerSignature
+    ) internal {
+        bytes memory signatures = _signatures(order);
+        vm.prank(account);
+        hookless.finaliseWithSignature(
+            order, signatures, _solveParams(solverId, NOW), destinationId, call, ownerSignature
+        );
+    }
+
+    /// @dev `account` submits `ownerSignature`, without a call, for an order whose fill is attested with `recipient`
+    /// as its solver.
+    function _finaliseWithSignature(
+        address account,
+        StandardOrder memory order,
+        bytes32 destinationId,
+        bytes memory ownerSignature
+    ) internal {
+        _finaliseWithSignature(account, order, recipientId, destinationId, hex"", ownerSignature);
     }
 
     function _withLockTag(
