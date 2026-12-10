@@ -16,18 +16,17 @@ import { console } from "forge-std/console.sol";
  * repeated.
  * - BtcPrism has the same address on every chain: it depends only on its salt and on the checkpoint it starts from,
  *   read from script/bitcoin.json (.lightClient.<network>). Changing the checkpoint changes the address.
- * - BitcoinOracle depends on its light client and on the chain's config (.oracle.<chain>), so it has the same address
- *   only on chains with the same config.
+ * - BitcoinOracle depends on its light client and on the chain's collateral token (.oracle.<chain>), so it has the
+ *   same address only on chains where that token has the same address.
  * - The hookless settlers depend only on initialOwner, the owner of the purchase fee. The Compact settler requires The
  *   Compact: deploy it with script/deploy.s.sol first.
  * BtcPrism starts at its checkpoint: until headers are submitted up to the Bitcoin tip, the oracle cannot prove
  * payments in later blocks. A header relayer has to keep it current.
  *
  * Config of a chain in script/bitcoin.json:
- *   "oracle": { "<chain>": {
- *     "chainId": 8453, "bitcoin": "mainnet", "disputedOrderFeeDestination": "0x..", "collateralToken": "0x..",
- * "collateralMultiplier": 1
- *   } }
+ *   "oracle": { "<chain>": { "chainId": 8453, "bitcoin": "mainnet", "collateralToken": "0x.." } }
+ * collateralToken is the token of the bonds and is immutable in the oracle. The size of a bond and who receives it
+ * are set by each output's context, not at deployment.
  *
  * Usage (RPC_URL_<CHAIN> has to be set for every chain):
  *   forge script script/bitcoin.s.sol:deployBitcoin --sig 'run(string[])' '[base]' --account deployer --broadcast
@@ -40,7 +39,6 @@ contract deployBitcoin is multichain {
     error MissingConfig(string key);
     error MissingContract(string name, address expected);
     error WrongChain(string chain, uint256 expected, uint256 actual);
-    error InvalidConfig(string key);
 
     string private constant BITCOIN_CONFIG = "/script/bitcoin.json";
 
@@ -136,26 +134,15 @@ contract deployBitcoin is multichain {
         string memory oracleKey,
         address lightClient
     ) internal returns (BitcoinOracle oracle) {
-        address disputedOrderFeeDestination =
-            vm.parseJsonAddress(config, string.concat(oracleKey, ".disputedOrderFeeDestination"));
+        // Immutable in the oracle, as the light client is.
         address collateralToken = vm.parseJsonAddress(config, string.concat(oracleKey, ".collateralToken"));
-        uint256 collateralMultiplier = vm.parseJsonUint(config, string.concat(oracleKey, ".collateralMultiplier"));
-        // All 3 are immutable in the oracle.
-        if (disputedOrderFeeDestination == address(0)) revert InvalidConfig("disputedOrderFeeDestination");
-        if (collateralMultiplier == 0 || collateralMultiplier > type(uint64).max) {
-            revert InvalidConfig("collateralMultiplier");
-        }
         if (collateralToken.code.length == 0) revert MissingContract("collateralToken", collateralToken);
 
         address expected = getExpectedCreate2Address(
-            ORACLE_SALT,
-            type(BitcoinOracle).creationCode,
-            abi.encode(lightClient, disputedOrderFeeDestination, collateralToken, uint64(collateralMultiplier))
+            ORACLE_SALT, type(BitcoinOracle).creationCode, abi.encode(lightClient, collateralToken)
         );
         if (expected.code.length == 0) {
-            oracle = new BitcoinOracle{ salt: ORACLE_SALT }(
-                lightClient, disputedOrderFeeDestination, collateralToken, uint64(collateralMultiplier)
-            );
+            oracle = new BitcoinOracle{ salt: ORACLE_SALT }(lightClient, collateralToken);
             if (address(oracle) != expected) revert NotExpectedAddress("oracle", expected, address(oracle));
         }
         oracle = BitcoinOracle(expected);
