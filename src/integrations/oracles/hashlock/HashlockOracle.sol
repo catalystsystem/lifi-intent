@@ -20,9 +20,11 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * An output of this oracle:
  * - `oracle` and `settler` are this contract and `chainId` is this chain.
  * - `context` is 64 bytes: `hashlock (32) | filler (32)`. `hashlock` is the SHA-256 of a 32-byte secret. `filler` is
- * who the fill is credited to: the solver that the input settler pays.
+ * who the fill is credited to: the solver the input settler is given. The settler pays it, or whoever purchased the
+ * order from it.
  * - `callbackData` is empty. The oracle calls nobody.
- * - `token`, `amount` and `recipient` are not read. They describe the other leg for the parties of the swap.
+ * - `token`, `amount` and `recipient` are part of what is attested and are not checked. They describe the other leg
+ * for the parties of the swap: the oracle does not know whether it was paid.
  *
  * To settle a paid order, call `reveal` and the input settler's finalise with the order's own `fillDeadline` as the
  * time of the fill. To settle an order that was not paid, call `attestNotFilled` and the input settler's refund on
@@ -31,14 +33,18 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * @dev
  * - The time of a fill is a time by which the secret was revealed and not the time it was revealed at. The caller
  * names it and the oracle only attests it if the secret was revealed by then. `revealedAt` and `SecretRevealed` carry
- * the time of the first reveal. An input settler that reads the time of a fill for anything but the fill deadline,
- * such as the signed order purchase of InputSettlerPurchase, must not use this oracle. HooklessInputSettlerEscrow
- * does not.
- * - `orderId` is named by the caller. An attestation or an event of this oracle does not show that an order exists.
+ * the time of the first reveal. An input settler for which the time of a fill decides anything but whether the fill
+ * deadline was met, such as the signed order purchase of InputSettlerPurchase, must not use this oracle. A purchase on
+ * HooklessInputSettlerEscrow has no time limit, so there the time decides nothing else.
+ * - `orderId` and `fillDeadline` are named by the caller. An attestation or an event of this oracle does not show
+ * that an order exists, that it was paid or that it was refunded: the input settler's events do. An output can have
+ * a fill attested for one deadline and a non-fill for an earlier one.
+ * - The input settler has to leave time to finalise: an escrow can be refunded after `expires` although the fill is
+ * attested. An order with `expires` at `fillDeadline` leaves none.
  * - A secret is public once a transaction that carries it is broadcast, also if that transaction reverts or lands
  * after the deadline. Whoever reveals must first check that the order pays them, and reveal with time to spare.
  * - The oracle does not check that `filler` can be paid. The input settler compares all 32 bytes with the solver it
- * is given.
+ * is given and pays the address in the rightmost 20: whoever reveals must first check that this is their address.
  */
 contract HashlockOracle is BaseInputOracle {
     /// @dev The context is not `hashlock (32) | filler (32)`.
@@ -55,13 +61,15 @@ contract HashlockOracle is BaseInputOracle {
     error AlreadyFilled();
 
     /// @dev Same event as the output settlers emit. `timestamp` is the fillDeadline the fill is attested for, and not
-    /// the time of the reveal. It is emitted for each deadline a fill is attested for.
+    /// the time of the reveal. `finalAmount` is the output's amount. It is emitted once for each deadline a fill is
+    /// attested for.
     event OutputFilled(
         bytes32 indexed orderId, bytes32 solver, uint32 timestamp, MandateOutput output, uint256 finalAmount
     );
-    /// @dev Same event as the output settlers emit. fillDeadline is named by the caller.
+    /// @dev Same event as the output settlers emit. fillDeadline is named by the caller. It is emitted once for each
+    /// deadline a non-fill is attested for.
     event OutputNotFilled(bytes32 indexed orderId, MandateOutput output, uint32 fillDeadline);
-    /// @dev Emitted once for an order's output, when its secret is first revealed.
+    /// @dev Emitted once for an order's output, when its secret is first revealed: in the block of `revealedAt`.
     event SecretRevealed(bytes32 indexed orderId, bytes32 indexed hashlock, bytes32 secret);
 
     /// @notice The time an output's secret was first revealed, or 0.
@@ -85,11 +93,25 @@ contract HashlockOracle is BaseInputOracle {
     }
 
     /**
+     * @notice Stores an attestation for an output of this oracle, as the input settler reads it.
+     * @return added False if the attestation was already stored.
+     */
+    function _attest(
+        MandateOutput calldata output,
+        bytes32 descriptionHash
+    ) internal returns (bool added) {
+        mapping(bytes32 => bool) storage attested = _attestations[block.chainid][output.oracle][output.settler];
+        added = !attested[descriptionHash];
+        if (added) attested[descriptionHash] = true;
+    }
+
+    /**
      * @notice Reveals the secret of an output and attests that the output was filled by fillDeadline.
      * @dev Anyone can call this function: the fill is credited to the filler in the output's context. The first call
      * for an output records the time of the reveal and has to be made at or before fillDeadline. Later calls attest
-     * the fill for any fillDeadline at or after that time, also once it has passed. The input settler only accepts a
-     * fill for a time at or before the fill deadline of the order.
+     * the fill for any fillDeadline at or after that time, also once it has passed. A call that attests nothing new
+     * succeeds and changes nothing. The input settler only accepts a fill for a time at or before the fill deadline
+     * of the order.
      * @param orderId Input chain order identifier.
      * @param output The output that is filled. Must target this oracle on this chain.
      * @param secret The preimage of the output's hashlock.
@@ -119,9 +141,9 @@ contract HashlockOracle is BaseInputOracle {
 
         bytes32 fillDescriptionHash =
             MandateOutputEncodingLib.hashFillDescription(filler, orderId, fillDeadline, output);
-        _attestations[block.chainid][output.oracle][output.settler][fillDescriptionHash] = true;
-
-        emit OutputFilled(orderId, filler, fillDeadline, output, output.amount);
+        if (_attest(output, fillDescriptionHash)) {
+            emit OutputFilled(orderId, filler, fillDeadline, output, output.amount);
+        }
     }
 
     /**
@@ -146,8 +168,6 @@ contract HashlockOracle is BaseInputOracle {
 
         bytes32 notFilledDescriptionHash =
             MandateOutputEncodingLib.hashNotFilledDescription(orderId, fillDeadline, output);
-        _attestations[block.chainid][output.oracle][output.settler][notFilledDescriptionHash] = true;
-
-        emit OutputNotFilled(orderId, output, fillDeadline);
+        if (_attest(output, notFilledDescriptionHash)) emit OutputNotFilled(orderId, output, fillDeadline);
     }
 }
