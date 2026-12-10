@@ -184,7 +184,7 @@ function spend({ fund, ws, outScript, locktime, sequence, priv, witnessFor }) {
   const sighash = bip143(tx, ws, fund.amount);
   tx.witness = witnessFor(signAll(sighash, priv));
   const full = serializeTx(tx, true);
-  return { tx, raw: full, sighash, txid: rev(dsha(serializeTx(tx, false))) };
+  return { tx, raw: full, sighash, txid: rev(dsha(serializeTx(tx, false))), wtxid: rev(dsha(full)) };
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -247,13 +247,16 @@ function verify(label, raw, spk, amount, expect) {
   return got;
 }
 
-// bcoin's own view of a transaction: it must parse back to the same bytes and txid.
-function crossCheckTx(label, raw, txid) {
+// bcoin's and bitcore's view of a transaction: it must parse back to the same bytes, txid and wtxid.
+function crossCheckTx(label, raw, txid, wtxid) {
   const tx = bcoin.TX.fromRaw(raw);
   if (!tx.toRaw().equals(raw)) throw new Error(label + ": bcoin reserializes differently");
   if (tx.txid() !== hex(txid)) throw new Error(label + ": bcoin txid differs");
+  if (tx.wtxid() !== hex(wtxid)) throw new Error(label + ": bcoin wtxid differs");
   const btx = new bitcore.Transaction(hex(raw));
   if (btx.id !== hex(txid)) throw new Error(label + ": bitcore txid differs");
+  if (btx.witnessHash !== hex(wtxid)) throw new Error(label + ": bitcore wtxid differs");
+  if (btx.toString() !== hex(raw)) throw new Error(label + ": bitcore reserializes differently");
   return tx;
 }
 
@@ -316,8 +319,10 @@ function buildHtlc(hashlock, claim, refund, height) {
   const test = segwitV0Address("tb", program);
   if (bcoin.Address.fromWitnessScripthash(program).toString("main") !== main) throw new Error("bcoin address");
   if (bcoin.Address.fromWitnessScripthash(program).toString("testnet") !== test) throw new Error("bcoin address");
-  const ba = bitcore.Address.payingTo(new bitcore.Script(ws), "livenet", bitcore.Address.PayToWitnessScriptHash);
-  if (ba.toString() !== main) throw new Error("bitcore address " + ba.toString() + " " + main);
+  const bitcoreAddress = bitcore.Address.payingTo(
+    new bitcore.Script(ws), "livenet", bitcore.Address.PayToWitnessScriptHash,
+  ).toString();
+  if (bitcoreAddress !== main) throw new Error("bitcore address " + bitcoreAddress + " " + main);
   return { ws, program, spk, main, test };
 }
 
@@ -327,9 +332,11 @@ function claimSpend(fund, h, claim, secret, ws, selector = Buffer.from([1]), sig
     witnessFor: (sig) => [sig, secret, selector, ws],
   });
 }
-function refundSpend(fund, refund, height, ws, { locktime = height, sequence = 0xfffffffd, selector = Buffer.alloc(0) } = {}) {
+function refundSpend(
+  fund, refund, height, ws, { locktime = height, sequence = 0xfffffffd, selector = Buffer.alloc(0), signer = refund } = {},
+) {
   return spend({
-    fund, ws, outScript: p2wpkh(refund.pub), locktime, sequence, priv: refund.priv,
+    fund, ws, outScript: p2wpkh(refund.pub), locktime, sequence, priv: signer.priv,
     witnessFor: (sig) => [sig, selector, ws],
   });
 }
@@ -347,8 +354,8 @@ const cases = HEIGHTS.map((height, i) => {
   const r = refundSpend(fund, refund, height, ws);
   verify(`case ${i} claim`, c.raw, spk, fund.amount, OK);
   verify(`case ${i} refund`, r.raw, spk, fund.amount, OK);
-  crossCheckTx(`case ${i} claim`, c.raw, c.txid);
-  const rtx = crossCheckTx(`case ${i} refund`, r.raw, r.txid);
+  crossCheckTx(`case ${i} claim`, c.raw, c.txid, c.wtxid);
+  const rtx = crossCheckTx(`case ${i} refund`, r.raw, r.txid, r.wtxid);
   // nLockTime = B: the refund is not final in block B and is final in block B + 1.
   if (rtx.isFinal(height, 0) || !rtx.isFinal(height + 1, 0)) throw new Error(`case ${i}: refund finality`);
   if (!bcoin.TX.fromRaw(c.raw).isFinal(1, 0)) throw new Error(`case ${i}: claim finality`);
@@ -372,9 +379,11 @@ const cases = HEIGHTS.map((height, i) => {
     claimTx: h0x(c.raw),
     claimSighash: h0x(c.sighash),
     claimTxid: h0x(c.txid),
+    claimWtxid: h0x(c.wtxid),
     refundTx: h0x(r.raw),
     refundSighash: h0x(r.sighash),
     refundTxid: h0x(r.txid),
+    refundWtxid: h0x(r.wtxid),
     refundFirstBlock: height + 1,
   };
 });
@@ -391,7 +400,7 @@ function negative(name, description, { preimage, witness, expect }) {
   const fund = funding("negative " + name, 7);
   const s = witness({ fund, ws, hashlock });
   const got = verify("negative " + name, s.raw, spk, fund.amount, expect);
-  crossCheckTx("negative " + name, s.raw, s.txid);
+  crossCheckTx("negative " + name, s.raw, s.txid, s.wtxid);
   return {
     name,
     description,
@@ -407,6 +416,8 @@ function negative(name, description, { preimage, witness, expect }) {
     amountSats: fund.amount,
     tx: h0x(s.raw),
     sighash: h0x(s.sighash),
+    txid: h0x(s.txid),
+    wtxid: h0x(s.wtxid),
     standardError: got.bcoinStandard,
     bitcoreError: got.bitcoreStandard,
     consensusResult: got.bcoinConsensus,
@@ -436,6 +447,24 @@ const negatives = [
     witness: ({ fund, ws, hashlock }) => claimSpend(fund, hashlock, NEG_CLAIM, NEG_SECRET, ws, Buffer.from([1]), NEG_REFUND),
     expect: { bcoinStandard: "NULLFAIL", bitcoreStandard: "SCRIPT_ERR_SIG_NULLFAIL", bcoinConsensus: "EVAL_FALSE" },
   }),
+  negative("refund signed by claim key", "Refund branch with nLockTime = B, signed by the claim key.", {
+    preimage: NEG_SECRET,
+    witness: ({ fund, ws }) => refundSpend(fund, NEG_REFUND, NEG_HEIGHT, ws, { signer: NEG_CLAIM }),
+    expect: { bcoinStandard: "NULLFAIL", bitcoreStandard: "SCRIPT_ERR_SIG_NULLFAIL", bcoinConsensus: "EVAL_FALSE" },
+  }),
+  negative(
+    "refund locktime is a time",
+    "Refund with nLockTime = 500000000, a timestamp, against the script's block height B: CLTV fails on the type " +
+      "mismatch although the number is larger than B.",
+    {
+      preimage: NEG_SECRET,
+      witness: ({ fund, ws }) => refundSpend(fund, NEG_REFUND, NEG_HEIGHT, ws, { locktime: 500_000_000 }),
+      expect: {
+        bcoinStandard: "UNSATISFIED_LOCKTIME", bitcoreStandard: "SCRIPT_ERR_UNSATISFIED_LOCKTIME",
+        bcoinConsensus: "UNSATISFIED_LOCKTIME",
+      },
+    },
+  ),
   negative("refund locktime B-1", "Refund with nLockTime = B - 1.", {
     preimage: NEG_SECRET,
     witness: ({ fund, ws }) => refundSpend(fund, NEG_REFUND, NEG_HEIGHT, ws, { locktime: NEG_HEIGHT - 1 }),
@@ -499,7 +528,9 @@ const verifiedWith = {
     },
   ],
   result: `${cases.length * 2} positive spends (claim and refund of every case) pass both interpreters under standard ` +
-    `flags and bcoin under consensus flags; every negative fails with the error it states. Generation aborts otherwise.`,
+    `flags and bcoin under consensus flags. ${negatives.length} policy-negative spends fail both interpreters under ` +
+    `standard flags, of which ${negatives.filter((n) => n.consensusResult !== "OK").length} are also ` +
+    `consensus-negative (fail bcoin under consensus flags), each with the error it states. Generation aborts otherwise.`,
 };
 
 const htlc = { verifiedWith, cases, negative: negatives };
@@ -553,7 +584,8 @@ function oifCase(i, { chainId, token, amount, recipient, fillDeadline }) {
 }
 
 const oif = {
-  description: "Outputs of a HashlockOracle and their hashes, encoded by make_vectors.mjs with its own keccak.",
+  description: "Outputs of a HashlockOracle and their hashes, encoded by make_vectors.mjs independently of the " +
+    "repository's libraries, with keccak-256 from @noble/hashes.",
   fillMagicString: FILL_MAGIC_STRING,
   fillMagic: h0x(FILL_MAGIC),
   notFilledMagicString: NOT_FILLED_MAGIC_STRING,

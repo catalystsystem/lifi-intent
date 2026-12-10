@@ -6,6 +6,7 @@ import { Test } from "forge-std/Test.sol";
 import { HashlockOracle } from "src/integrations/oracles/hashlock/HashlockOracle.sol";
 import { MandateOutput, MandateOutputEncodingLib } from "src/libs/MandateOutputEncodingLib.sol";
 
+import { RefEncodingLib } from "../../util/RefEncodingLib.sol";
 import { HtlcScript } from "./HtlcScript.sol";
 
 /// @dev The encoding library takes calldata.
@@ -42,15 +43,15 @@ contract MandateOutputEncodingHarness {
  * - htlc.json: P2WSH hash-time-locks, with a claim and a refund of each, and spends that must fail. The generator
  *   verified the spends with bcoin and bitcore-lib before writing them. Here they are not executed: this test checks
  *   that HtlcScript builds the same script, and that the secret a claim reveals on Bitcoin opens the oracle.
- * - oif.json: outputs of the oracle with their output, fill and not-filled hashes, encoded with the generator's own
- *   keccak.
+ * - oif.json: outputs of the oracle with their output, fill and not-filled hashes, encoded by the generator without
+ *   the repository's libraries, with the keccak-256 of the noble-hashes package.
  */
 contract HtlcVectorsTest is Test {
     string constant DIR = "test/oracle/hashlock/vectors/";
 
     /// @dev The number of vectors of each kind, so that a shorter file cannot quietly drop some.
     uint256 constant HTLC_CASES = 13;
-    uint256 constant NEGATIVE_CASES = 9;
+    uint256 constant NEGATIVE_CASES = 11;
     uint256 constant OIF_CASES = 4;
 
     uint32 constant CLAIM_SEQUENCE = 0xfffffffd;
@@ -132,6 +133,9 @@ contract HtlcVectorsTest is Test {
         bytes[] witness;
         /// @dev As explorers print it.
         bytes32 txid;
+        /// @dev The double SHA-256 of the whole transaction, witness included, as explorers print it. It covers the
+        /// signatures, which the txid does not.
+        bytes32 wtxid;
     }
 
     function _le(
@@ -210,6 +214,17 @@ contract HtlcVectorsTest is Test {
         s.locktime = uint32(_le(raw, at, 4));
         bytes memory stripped = bytes.concat(_slice(raw, 0, 4), _slice(raw, 6, endOfOutputs - 6), _slice(raw, at, 4));
         s.txid = _reverse(sha256(abi.encodePacked(sha256(stripped))));
+        s.wtxid = _reverse(sha256(abi.encodePacked(sha256(raw))));
+    }
+
+    /// @dev Expected proof key, from the reference encoding and not from the library the oracle uses.
+    function _fillHash(
+        bytes32 filler,
+        bytes32 orderId,
+        uint32 fillDeadline,
+        MandateOutput memory output
+    ) internal pure returns (bytes32) {
+        return keccak256(RefEncodingLib.encodeFillDescription(filler, orderId, fillDeadline, output));
     }
 
     // --- htlc.json --- //
@@ -264,6 +279,21 @@ contract HtlcVectorsTest is Test {
         }
     }
 
+    /// @dev The wtxid pins every byte of the signed negative spends, so that one cannot turn into another failure.
+    function test_negative_spends_match_their_txid_and_wtxid() external view {
+        for (uint256 i; i < NEGATIVE_CASES; ++i) {
+            string memory label = vm.parseJsonString(htlc, _key(".negative", i, "name"));
+            Spend memory s = _readSpend(vm.parseJsonBytes(htlc, _key(".negative", i, "tx")));
+            assertEq(s.txid, vm.parseJsonBytes32(htlc, _key(".negative", i, "txid")), label);
+            assertEq(s.wtxid, vm.parseJsonBytes32(htlc, _key(".negative", i, "wtxid")), label);
+            assertEq(s.prevTxid, vm.parseJsonBytes32(htlc, _key(".negative", i, "fundingTxid")), label);
+            assertEq(s.vout, vm.parseJsonUint(htlc, _key(".negative", i, "vout")), label);
+            assertEq(
+                s.witness[s.witness.length - 1], vm.parseJsonBytes(htlc, _key(".negative", i, "witnessScript")), label
+            );
+        }
+    }
+
     function test_height_push_is_minimal_at_the_byte_boundaries() external pure {
         assertEq(HtlcScript.heightPush(1), hex"51");
         assertEq(HtlcScript.heightPush(16), hex"60");
@@ -303,9 +333,7 @@ contract HtlcVectorsTest is Test {
             oracle.reveal(orderId, output, vm.parseJsonBytes32(htlc, _case(other, "secret")), fillDeadline);
 
             oracle.reveal(orderId, output, vm.parseJsonBytes32(htlc, _case(i, "secret")), fillDeadline);
-            assertTrue(
-                _proven(output, encoding.fillDescriptionHash(filler, orderId, fillDeadline, output)), vm.toString(i)
-            );
+            assertTrue(_proven(output, _fillHash(filler, orderId, fillDeadline, output)), vm.toString(i));
         }
     }
 
@@ -318,6 +346,7 @@ contract HtlcVectorsTest is Test {
             Spend memory claim = _readSpend(vm.parseJsonBytes(htlc, _case(i, "claimTx")));
 
             assertEq(claim.txid, vm.parseJsonBytes32(htlc, _case(i, "claimTxid")), label);
+            assertEq(claim.wtxid, vm.parseJsonBytes32(htlc, _case(i, "claimWtxid")), label);
             assertEq(claim.prevTxid, vm.parseJsonBytes32(htlc, _case(i, "fundingTxid")), label);
             assertEq(claim.vout, vm.parseJsonUint(htlc, _case(i, "vout")), label);
             assertEq(claim.sequence, CLAIM_SEQUENCE, label);
@@ -334,8 +363,12 @@ contract HtlcVectorsTest is Test {
             bytes32 orderId = keccak256(abi.encode("btc claim", i));
             uint32 fillDeadline = uint32(vm.getBlockTimestamp() + 1 hours);
             oracle.reveal(orderId, output, secret, fillDeadline);
-            assertTrue(_proven(output, encoding.fillDescriptionHash(filler, orderId, fillDeadline, output)), label);
-            assertEq(oracle.revealedAt(orderId, encoding.outputHash(output)), vm.getBlockTimestamp(), label);
+            assertTrue(_proven(output, _fillHash(filler, orderId, fillDeadline, output)), label);
+            assertEq(
+                oracle.revealedAt(orderId, keccak256(RefEncodingLib.encodeMandateOutput(output))),
+                vm.getBlockTimestamp(),
+                label
+            );
         }
     }
 
@@ -345,7 +378,9 @@ contract HtlcVectorsTest is Test {
             Spend memory refund = _readSpend(vm.parseJsonBytes(htlc, _case(i, "refundTx")));
             uint256 height = vm.parseJsonUint(htlc, _case(i, "height"));
             assertEq(refund.txid, vm.parseJsonBytes32(htlc, _case(i, "refundTxid")), label);
+            assertEq(refund.wtxid, vm.parseJsonBytes32(htlc, _case(i, "refundWtxid")), label);
             assertEq(refund.prevTxid, vm.parseJsonBytes32(htlc, _case(i, "fundingTxid")), label);
+            assertEq(refund.vout, vm.parseJsonUint(htlc, _case(i, "vout")), label);
             assertEq(refund.sequence, CLAIM_SEQUENCE, label);
             assertEq(refund.locktime, height, label);
             assertEq(vm.parseJsonUint(htlc, _case(i, "refundFirstBlock")), height + 1, label);

@@ -1,5 +1,5 @@
 {
-  "description": "Outputs of a HashlockOracle and their hashes, encoded by make_vectors.mjs with its own keccak.",
+  "description": "Outputs of a HashlockOracle and their hashes, encoded by make_vectors.mjs independently of the repository's libraries, with keccak-256 from @noble/hashes.",
   "fillMagicString": "OIF.Fill",
   "fillMagic": "0xd1252dff",
   "notFilledMagicString": "OIF.NotFilled",
