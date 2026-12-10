@@ -1,0 +1,84 @@
+# Hashlock swap: Bitcoin -> VM chain (the user sends BTC, receives tokens)
+#
+# The user makes the secret and locks first, on Bitcoin, in a P2WSH script that
+# the solver claims with the secret (Kc = solver) and the user refunds from
+# block B + 1 (Kr = user). The solver then escrows the tokens on the VM chain in
+# an order whose output names the USER as filler. The user's reveal on the VM
+# chain pays the user and makes the secret public; the solver uses it to claim
+# the BTC. Bitcoin is the long leg, the VM order the short one.
+#
+# Render:  d2 --theme 0 src/integrations/oracles/hashlock/diagrams/hashlock-btc-to-vm.d2 hashlock-btc-to-vm.svg
+#
+# Phase 1 is only locks: nothing calls the oracle. Every oracle call is in
+# phase 2, batched with the escrow call it enables.
+# See src/integrations/oracles/hashlock/README.md and HashlockOracle.sol
+# and src/input/hookless/HooklessInputSettlerEscrow.sol.
+#
+# [VM] marks a contract on the VM chain.
+
+shape: sequence_diagram
+
+user: "User\n(makes the secret;\nfiller on the VM chain)"
+relayer: "Relayer\n[optional]"
+oracle: "Hashlock Oracle\n[VM]"
+escrow: "Hookless Escrow\n[VM]"
+solver: "Solver\n(order.user on the VM chain)"
+btc: "Bitcoin"
+
+agree: "0. Agreed off-chain" {
+  user -> solver: "hashlock = SHA-256(secret), Kr, payee address, BTC amount"
+  solver -> user: "Kc, B, the VM order (inputs, fillDeadline, expires)"
+  user.secret: "The secret is 32 random bytes made in the user's client.\nIt is never sent to the solver or a server."
+}
+
+phase1: "Phase 1: locks (no oracle call)" {
+  user -> btc: "1. Pay the P2WSH script\n(claim: Kc + secret; refund: Kr from block B + 1)"
+  solver -> btc: "2. Check: outpoint unspent, exact sats,\nrebuilt script, confirmations"
+  solver -> escrow: "3. open(order): inputs = tokens,\ncontext = hashlock | user, inputOracle = oracle"
+  user -> escrow: "4. Check: order id, Deposited and final,\none output, oracle, filler, inputs, deadlines"
+}
+
+phase2: "Phase 2: settlement" {
+  user -> relayer: "5. Before the disclosure cutoff:\nthe reveal + finalise batch" {
+    style.stroke-dash: 3
+  }
+  relayer -> oracle: "6a. reveal(orderId, output, secret, fillDeadline)"
+  oracle.r: "First reveal: requires now <= fillDeadline, records revealedAt.\nAttests the fill for fillDeadline, credited to the context's filler.\nThe secret is public from the broadcast on."
+  relayer -> escrow: "6b. finalise(order, [(fillDeadline, user)])"
+  escrow -> oracle: "6c. efficientRequireProven"
+  escrow -> user: "6d. Tokens to the order owner (the user, or its purchaser)"
+  solver -> oracle: "7. Read the secret: SecretRevealed, calldata or mempool"
+  solver -> btc: "8. Claim with [sig(Kc), secret, 01, script]\nbefore block B + 1 (budget against fast blocks)"
+}
+
+nonfill: "Phase 2, not paid: the user never reveals" {
+  solver -> oracle: "after fillDeadline: attestNotFilled(orderId, output, fillDeadline)" {
+    style.stroke-dash: 3
+    style.stroke: "#bf2e2e"
+  }
+  solver -> escrow: "refundOnNonFill(order, 0)" {
+    style.stroke-dash: 3
+    style.stroke: "#bf2e2e"
+  }
+  escrow -> solver: "Tokens back to order.user (the solver)" {
+    style.stroke: "#bf2e2e"
+  }
+  user -> btc: "From block B + 1: refund with [sig(Kr), empty, script], nLockTime = B" {
+    style.stroke: "#bf2e2e"
+  }
+  btc.race: "The claim branch never expires: until the refund\nconfirms, the solver's claim can still win."
+}
+
+late: "Failure: the user reveals after fillDeadline" {
+  user -> oracle: "reveal reverts for fillDeadline, but the secret is public" {
+    style.stroke-dash: 3
+    style.stroke: "#bf2e2e"
+  }
+  solver -> escrow: "attestNotFilled + refundOnNonFill: tokens back to the solver" {
+    style.stroke: "#bf2e2e"
+  }
+  solver -> btc: "Claims the BTC with the secret before the user's refund" {
+    style.stroke: "#bf2e2e"
+  }
+  user.loss: "The user loses the BTC. Bounded only by\nthe user's disclosure cutoff."
+}
