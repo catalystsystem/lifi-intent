@@ -14,8 +14,9 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * message passes between the chains but the secret.
  *
  * The oracle is the output's `oracle` and `settler` and the order's `inputOracle`, on the chain of the input settler.
- * It holds no funds, calls no contract and has no owner. It is not called when an order is opened: only when an order
- * is settled.
+ * It holds no funds, calls no contract and has no owner. A swap does not call it when an order is opened, only when
+ * an order is settled. It does not know the orders: it accepts a call before an order is opened and after it is
+ * settled.
  *
  * An output of this oracle:
  * - `oracle` and `settler` are this contract and `chainId` is this chain.
@@ -32,10 +33,11 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  *
  * @dev
  * - The time of a fill is a time by which the secret was revealed and not the time it was revealed at. The caller
- * names it and the oracle only attests it if the secret was revealed by then. `revealedAt` and `SecretRevealed` carry
- * the time of the first reveal. An input settler for which the time of a fill decides anything but whether the fill
- * deadline was met, such as the signed order purchase of InputSettlerPurchase, must not use this oracle. A purchase on
- * HooklessInputSettlerEscrow has no time limit, so there the time decides nothing else.
+ * names it and the oracle only attests it if the secret was revealed by then. `revealedAt` holds the time of the
+ * first reveal, and `SecretRevealed` is emitted in that block. An input settler for which the time of a fill decides
+ * anything but whether the fill deadline was met, such as the signed order purchase of InputSettlerPurchase, must not
+ * use this oracle. A purchase on HooklessInputSettlerEscrow applies whenever the order was filled, so there the time
+ * decides nothing else.
  * - `orderId` and `fillDeadline` are named by the caller. An attestation or an event of this oracle does not show
  * that an order exists, that it was paid or that it was refunded: the input settler's events do. An output can have
  * a fill attested for one deadline and a non-fill for an earlier one.
