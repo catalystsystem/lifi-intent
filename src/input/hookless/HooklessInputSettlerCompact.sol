@@ -175,8 +175,9 @@ contract HooklessInputSettlerCompact is InputSettlerCompact, PurchaseFee {
      * purchase fee, which goes to the owner. The purchaser becomes the order owner for that solver: if the fill of the
      * order's first output is credited to it, the order is finalised to the purchaser.
      * @param order Order to purchase.
-     * @param orderSolvedByIdentifier Solver to buy the order from. Is not validated: it is paid at once, and if the
-     * fill is credited to another solver the purchaser is not paid.
+     * @param orderSolvedByIdentifier Solver to buy the order from: the address in its rightmost 20 bytes, not 0. It is
+     * not compared with a fill: it is paid at once, and if the fill is credited to another solver the purchaser is
+     * not paid.
      * @param purchaser The new order owner.
      * @param expiryTimestamp Reverts if the purchase is executed after this time.
      */

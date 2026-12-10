@@ -20,8 +20,8 @@ struct BtcTxProof {
      */
     uint256 txIndex;
     /**
-     * @notice Merkle proof. Concatenated sibling hashes, 32*n bytes, each as block explorers show it. Trailing
-     * bytes short of a sibling are ignored.
+     * @notice Merkle proof. Concatenated sibling hashes of 32 bytes, each as block explorers show it. Trailing bytes
+     * short of a sibling are ignored.
      */
     bytes txMerkleProof;
     /**
