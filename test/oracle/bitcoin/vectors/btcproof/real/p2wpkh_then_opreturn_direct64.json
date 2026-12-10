@@ -1,7 +1,7 @@
 {
  "name": "p2wpkh_then_opreturn_direct64",
  "kind": "real",
- "why": "Payment followed by OP_RETURN with a minimal direct push of 64 bytes (6a40...): the shape standard wallets produce for 64 bytes. BitcoinOracle only accepts 6a4c40 (InvalidFillTag here).",
+ "why": "Payment followed by OP_RETURN with a minimal direct push of 64 bytes (6a40...): the shape standard wallets produce for 64 bytes. BitcoinOracle expects the same push for 64 bytes of callbackData.",
  "height": 978352,
  "blockHash": "0x00000000000000000001c0108aab4a4a6a6978991906dc373a3a78274f5089f8",
  "blockHeader": "0x00e00020355b61b2564c3278b29a61f46aff9362419face96108000000000000000000006e42d1e3bbcd759aa5814d6ed4736de23cba68feb891eb2493158996fce6314dc3f50e6ba3f00117c1c0c906",

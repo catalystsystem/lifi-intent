@@ -46,7 +46,7 @@ MAX_SUPPLY_SATS = 21_000_000 * 100_000_000
 # lists output indices that are the last output (validateTxData must revert there).
 # --------------------------------------------------------------------------------------------------------------------
 MANIFEST = [
-    # Existing fixtures from lifi-oif test/integration/BitcoinPayoutVectors.sol, re-fetched so both suites agree.
+    # Payments that lifi-oif's Bitcoin integration tests also use, re-fetched so both suites agree.
     dict(name="payout_a_p2pkh_v1_only_output", txid="f1051a6d34f90d86f11587773334c29811634c4027fcf8e979da9a652ba29cfb",
          why="Existing fixture A: v1, 2 SegWit inputs (empty signature scripts), single P2PKH output (payment is the last output).",
          outputs=[0], last_payment=[0], props=dict(version=1, n_out=1, segwit=True, types={0: "p2pkh"})),
@@ -100,7 +100,7 @@ MANIFEST = [
          props=dict(types={0: "p2wpkh", 1: "opreturn"}, script_prefix={1: "6a4c"})),
     dict(name="p2wpkh_then_opreturn_direct64", txid="f8d3b16a2110901584e1b55b4eaa1f070a4fb3b55710c68f270ea4bc88363f9e",
          why="Payment followed by OP_RETURN with a minimal direct push of 64 bytes (6a40...): the shape standard "
-             "wallets produce for 64 bytes. BitcoinOracle only accepts 6a4c40 (InvalidFillTag here).",
+             "wallets produce for 64 bytes. BitcoinOracle expects the same push for 64 bytes of callbackData.",
          outputs=[0, 1], tagged=[0], props=dict(types={0: "p2wpkh", 1: "opreturn"}, script_prefix={1: "6a40"},
                                                 script_len={1: 66})),
     # Compact-size boundaries.
@@ -470,7 +470,7 @@ def fetch_real(m):
         pairs.append(pair)
         cur, idx = dsha(pair), idx >> 1
     check(not any(is_tx64(p) for p in pairs), "a node pair on the real path matches the 64-byte predicate")
-    check(not any(old_check(p) for p in pairs), "a node pair on the real path trips the current check")
+    check(not any(old_check(p) for p in pairs), "a node pair on the real path trips the old check")
 
     raw, outs, ins = tx["stripped"], tx["outs"], tx["ins"]
     p = m.get("props", {})
@@ -755,8 +755,8 @@ def synthetic_vectors(real):
     for k in (18, 20, 23):
         p = bytearray(shape64(2, 0))
         p[41] = k
-        pair_vec(f"pair64_k{k}_old_check_oob", f"Signature script length {k}: the current check reads past the "
-                 "64 bytes (Panic 0x32) instead of returning false.", bytes(p), False)
+        pair_vec(f"pair64_k{k}_old_check_oob", f"Signature script length {k}: the check before isTransaction64 read past "
+                 "the 64 bytes (Panic 0x32) instead of returning false.", bytes(p), False)
     # the real 64-byte transactions themselves, for the predicate
     for v in real:
         if v["rawTxLength"] == 64:
