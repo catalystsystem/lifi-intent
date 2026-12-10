@@ -41,11 +41,11 @@ abstract contract PurchaseFee is Ownable {
      */
     uint64 public purchaseFee = 0;
     /**
-     * @notice Next purchase fee. Will be applied: nextPurchaseFeeTime < block.timestamp
+     * @notice Next purchase fee. Anyone can apply it with applyPurchaseFee from nextPurchaseFeeTime.
      */
     uint64 public nextPurchaseFee = 0;
     /**
-     * @notice When the next purchase fee will be applied. Is type(uint64).max when no change is scheduled.
+     * @notice From when the next purchase fee can be applied. Is type(uint64).max when no change is scheduled.
      */
     uint64 public nextPurchaseFeeTime = type(uint64).max;
 

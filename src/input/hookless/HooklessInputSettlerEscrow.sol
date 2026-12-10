@@ -119,7 +119,8 @@ contract HooklessInputSettlerEscrow is InputSettlerEscrow, PurchaseFee {
      * to it, the order is finalised to the purchaser. Native inputs are paid with msg.value, which has to be exactly
      * their sum.
      * @param order Order to purchase.
-     * @param orderSolvedByIdentifier Solver of the order. Is not validated, if wrong the purchase is skipped.
+     * @param orderSolvedByIdentifier Solver to buy the order from. Is not validated: it is paid at once, and if the
+     * fill is credited to another solver the purchaser is not paid.
      * @param purchaser The new order owner.
      * @param expiryTimestamp Reverts if the purchase is executed after this time.
      */

@@ -10,7 +10,7 @@ struct BtcTxProof {
      */
     bytes blockHeader;
     /**
-     * @notice Bitcoin transaction ID, equal to SHA256(SHA256(rawTx))
+     * @notice Bitcoin transaction ID as block explorers show it: SHA256(SHA256(rawTx)) with its bytes reversed.
      */
     // This is not gas-optimized--we could omit it and compute from rawTx. But
     //s the cost is minimal, and keeping it allows better revert messages.
@@ -20,7 +20,8 @@ struct BtcTxProof {
      */
     uint256 txIndex;
     /**
-     * @notice Merkle proof. Concatenated sibling hashes, 32*n bytes.
+     * @notice Merkle proof. Concatenated sibling hashes, 32*n bytes, each as block explorers show it. Trailing
+     * bytes short of a sibling are ignored.
      */
     bytes txMerkleProof;
     /**
