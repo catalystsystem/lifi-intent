@@ -5,7 +5,7 @@ import { Endian } from "../Endian.sol";
 import { BitcoinTx, BitcoinTxIn, BitcoinTxOut, BtcTxProof } from "../interfaces/BtcStructs.sol";
 
 // Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/library/BtcProof.sol at
-// ae79b558a7801235dfcef91db431082f67073ca5, formatted with this repository's forge fmt. Change it there first, then
+// 963eaeda9a224dbee68a4bc7f2c887450d6521ff, formatted with this repository's forge fmt. Change it there first, then
 // vendor the new revision.
 
 error TxMerkleRootMismatch(bytes32 blockTxRoot, bytes32 txRoot);

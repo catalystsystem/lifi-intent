@@ -4,6 +4,10 @@ pragma solidity >=0.8.0;
 import { Endian } from "../Endian.sol";
 import "./BitcoinOpcodes.sol";
 
+// Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/library/BtcScript.sol at
+// 58164e1d6a7581f3162815f9f573bcb31d1d063f, formatted with this repository's forge fmt. Change it there first, then
+// vendor the new revision.
+
 enum AddressType {
     UNKNOWN,
     P2PKH,
