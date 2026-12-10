@@ -29,12 +29,12 @@ escrowB: "Hookless Escrow\n[B]"
 agree: "0. Agreed off-chain" {
   user -> solver: "hashlock = SHA-256(secret), both orders, the user's payee on B"
   solver -> user: "the solver's payee on A"
-  user.secret: "The secret is 32 random bytes made in the user's client.\nIt is never sent to the solver or a server."
+  user.secret: "The secret is 32 random bytes made in the user's client.\nIt goes to nobody until the counter leg is checked: then only\nin the reveal, to the chain or to a relayer trusted to submit it."
 }
 
 phase1: "Phase 1: locks (no oracle call)" {
   user -> escrowA: "1. open(orderA): inputs on A,\ncontext = hashlock | solver, inputOracle = oracle A"
-  solver -> escrowA: "2. Check: order id, Deposited and final,\none output, oracle, filler, inputs, deadlines"
+  solver -> escrowA: "2. Check: order id, Deposited and final,\none output, oracle, filler, inputs, deadlines;\nreserve it for this one counter leg"
   solver -> escrowB: "3. open(orderB): inputs on B,\ncontext = hashlock | user, inputOracle = oracle B"
   user -> escrowB: "4. Check the same for order B"
 }
@@ -70,11 +70,11 @@ nonfill: "Phase 2, not paid: the user never reveals" {
 }
 
 late: "Failures" {
-  user -> oracleB: "The user reveals after fillDeadlineB: it reverts, the secret is public;\nthe solver is refunded on B and can still reveal on A" {
+  user -> oracleB: "The user's first reveal on B is after fillDeadlineB: it reverts, the secret is public;\nthe solver is refunded on B and can still reveal on A" {
     style.stroke-dash: 3
     style.stroke: "#bf2e2e"
   }
-  solver -> oracleA: "The solver reveals after fillDeadlineA: it reverts;\nthe user is refunded on A and keeps what it took on B" {
+  solver -> oracleA: "The solver's first reveal on A is after fillDeadlineA: it reverts;\nthe user is refunded on A and keeps what it took on B" {
     style.stroke-dash: 3
     style.stroke: "#bf2e2e"
   }

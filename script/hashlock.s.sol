@@ -12,10 +12,12 @@ import { console } from "forge-std/console.sol";
  * a run can be repeated.
  * - The oracle has no constructor arguments, no owner and no settings: its address depends only on its salt and its
  *   creation code. It is the same on every chain where the CREATE2 factory (0x4e59..956C) is deployed, for the
- *   same build. A chain where code already sits at that address is skipped.
- * - A swap also needs an input settler on the chain: HooklessInputSettlerEscrow, deployed by script/bitcoin.s.sol
- *   (runSettlers). This script does not deploy or configure it. For a swap with no admin power, use an escrow deployed
- *   with no owner. See src/integrations/oracles/hashlock/README.md.
+ *   same build. A chain where the oracle's runtime code already sits at that address is skipped; any other code
+ *   there reverts the run.
+ * - A swap also needs an input settler on the chain: HooklessInputSettlerEscrow. This script does not deploy or
+ *   configure it. script/bitcoin.s.sol (runSettlers) deploys it together with HooklessInputSettlerCompact, and reverts
+ *   before deploying either unless The Compact is deployed at its fixed address on the chain. For a swap with no admin
+ *   power, use an escrow deployed with no owner. See src/integrations/oracles/hashlock/README.md.
  *
  * Usage (RPC_URL_<CHAIN> has to be set for every chain):
  *   forge script script/hashlock.s.sol:deployHashlock --sig 'run(string[])' '[base,arbitrum]' --account deployer \
@@ -25,6 +27,7 @@ import { console } from "forge-std/console.sol";
  */
 contract deployHashlock is multichain {
     error NotExpectedAddress(string name, address expected, address actual);
+    error UnexpectedCode(string name, address at, bytes32 expectedCodehash, bytes32 actualCodehash);
 
     bytes32 constant ORACLE_SALT = bytes32(0);
 
@@ -42,6 +45,9 @@ contract deployHashlock is multichain {
             oracle = new HashlockOracle{ salt: ORACLE_SALT }();
             if (address(oracle) != expected) revert NotExpectedAddress("oracle", expected, address(oracle));
         }
+        // The oracle has no immutables, so its deployed code is exactly its runtime code.
+        bytes32 codehash = keccak256(type(HashlockOracle).runtimeCode);
+        if (expected.codehash != codehash) revert UnexpectedCode("oracle", expected, codehash, expected.codehash);
         oracle = HashlockOracle(expected);
         console.log("HashlockOracle", getChain(), expected);
     }

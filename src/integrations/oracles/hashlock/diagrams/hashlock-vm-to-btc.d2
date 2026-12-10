@@ -27,14 +27,14 @@ solver: "Solver\n(filler on the VM chain)"
 agree: "0. Agreed off-chain" {
   user -> solver: "hashlock = SHA-256(secret), Kc, the VM order"
   solver -> user: "Kr, B, BTC amount, payee address"
-  user.secret: "The secret is 32 random bytes made in the user's client.\nIt is never sent to the solver or a server."
+  user.secret: "The secret is 32 random bytes made in the user's client.\nIt goes to nobody until the counter leg is checked: then only\nin the witness of the Bitcoin claim, which makes it public."
 }
 
 phase1: "Phase 1: locks (no oracle call)" {
   user -> escrow: "1. open(order): inputs = tokens,\ncontext = hashlock | solver, inputOracle = oracle"
-  solver -> escrow: "2. Check: order id, Deposited and final,\none output, oracle, filler, inputs, deadlines"
+  solver -> escrow: "2. Check: order id, Deposited and final,\none output, oracle, filler, inputs, deadlines;\nreserve it for this one counter leg"
   solver -> btc: "3. Pay the P2WSH script\n(claim: Kc + secret; refund: Kr from block B + 1)"
-  user -> btc: "4. Check: outpoint unspent, exact sats,\nrebuilt script, confirmations"
+  user -> btc: "4. Check: outpoint unspent, not an immature coinbase,\nexact sats, rebuilt script, confirmations"
 }
 
 phase2: "Phase 2: settlement" {
@@ -42,17 +42,17 @@ phase2: "Phase 2: settlement" {
   btc.pub: "The secret is public from the broadcast on,\nalso if the claim is replaced or not mined."
   solver -> btc: "6. Read the secret from the mempool or the chain"
   solver -> oracle: "7a. reveal(orderId, output, secret, fillDeadline)"
-  oracle.r: "First reveal: requires now <= fillDeadline, records revealedAt.\nAttests the fill for fillDeadline, credited to the context's filler."
+  oracle.r: "First reveal: requires 0 < now <= fillDeadline, records revealedAt.\nAttests the fill for fillDeadline, credited to the context's filler."
   solver -> escrow: "7b. finalise(order, [(fillDeadline, solver)])"
   escrow -> oracle: "7c. efficientRequireProven"
   escrow -> solver: "7d. Tokens to the order owner (the solver, or its purchaser)"
 }
 
 nonfill: "Phase 2, not paid: the user never claims" {
-  solver -> btc: "From block B + 1, promptly: refund with [sig(Kr), empty, script], nLockTime = B" {
+  solver -> btc: "When the tip reaches B: broadcast the prepared refund\n[sig(Kr), empty, script], nLockTime = B, for block B + 1;\nwatch it to confirmation" {
     style.stroke: "#bf2e2e"
   }
-  btc.race: "The claim branch never expires: until the refund confirms,\nthe user can still claim, and then the solver must still\nreveal by fillDeadline. Budget against slow blocks."
+  btc.race: "The claim branch never expires: until the refund confirms,\nthe user can still claim, and then the solver must still\nreveal by fillDeadline. That deadline is a risk budget,\nnot a bound on the claim: budget against slow blocks."
   user -> oracle: "after fillDeadline: attestNotFilled(orderId, output, fillDeadline)" {
     style.stroke-dash: 3
     style.stroke: "#bf2e2e"
@@ -71,7 +71,7 @@ late: "Failures" {
     style.stroke-dash: 3
     style.stroke: "#bf2e2e"
   }
-  solver -> oracle: "The solver reveals after fillDeadline: it reverts;\nthe user is refunded on the non-fill and keeps the BTC" {
+  solver -> oracle: "The solver's first reveal is after fillDeadline: it reverts;\nthe user is refunded on the non-fill and keeps the BTC" {
     style.stroke-dash: 3
     style.stroke: "#bf2e2e"
   }

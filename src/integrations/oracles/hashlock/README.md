@@ -1,6 +1,6 @@
 # Hashlock oracle
 
-This document specifies `HashlockOracle` (`src/integrations/oracles/hashlock/HashlockOracle.sol`) and the swaps built on it. It is normative for every implementation of the oracle and for every client that takes part in such a swap. The shared formats it uses are defined in `../STRUCTURE.md` ("Common data and wire format") and in `src/libs/MandateOutputEncodingLib.sol`.
+This document specifies `HashlockOracle` (`src/integrations/oracles/hashlock/HashlockOracle.sol`) and the swaps built on it. It is normative for every implementation of the oracle and for every client that takes part in such a swap. The shared formats it uses are defined in `src/libs/MandateOutputEncodingLib.sol` and in `STRUCTURE.md` ("Common data and wire format"). `STRUCTURE.md` is the cross-implementation specification of the workspace that holds this repository and its Solana and Stellar counterparts; it is kept outside this repository and is not versioned with it. The parts of it this document relies on are quoted here (sections 3 and 11).
 
 ## 1. Purpose
 
@@ -12,7 +12,7 @@ The oracle attests, on its own chain, that an order's output was filled when the
 
 - **User.** Makes the secret, locks first, and holds the long leg. The user is paid on the solver's leg.
 - **Solver.** Is picked off-chain before the user locks, locks second, and holds the short leg. The solver is paid on the user's leg once the secret is public.
-- **Relayer.** Optional. Submits transactions for a party that has no gas on a chain. A relayer can delay or withhold a transaction; it cannot change who is paid.
+- **Relayer.** Optional. Submits transactions for a party that has no gas on a chain. A relayer handed the reveal batch receives the secret before it is included: it can publish it, delay the transaction or withhold it. The party that uses it trusts it to submit in time. With the two-argument `finalise(order, solveParams)` it cannot change who is paid.
 - **Anyone.** `reveal`, `attestNotFilled`, the escrow's `finalise(order, solveParams)`, `refund` and `refundOnNonFill` are all permissionless.
 
 A swap has two phases.
@@ -30,7 +30,7 @@ A swap has two phases.
 
 The fill is attested for the order's `fillDeadline` and not for the time of the block. `finalise` must be given the exact timestamp the fill was attested for, and a transaction cannot know the time of the block it lands in, so a batch whose calldata is fixed before inclusion has to name a time it already knows. Any `T` with `revealedAt <= T <= fillDeadline` would be accepted; the deadline is the one value that works wherever the batch lands before it, and after it if the reveal was recorded in time.
 
-A batch that reverts as a whole records nothing, but the secret in its calldata is public all the same (section 9). A client can let the `finalise` call fail without undoing the `reveal`, for example with Multicall3 `aggregate3` and `allowFailure` set for the `finalise` call only. The recorded reveal then blocks `refundOnNonFill`, and `finalise` can be retried until `expires`.
+A batch that reverts as a whole records nothing, but the secret in its calldata is public all the same (section 9). A client can let the `finalise` call fail without undoing the `reveal`, for example with Multicall3 `aggregate3` and `allowFailure` set for the `finalise` call only. A reveal recorded at or before the order's own `fillDeadline` then blocks `refundOnNonFill`, and `finalise` can be retried until `expires`; a reveal recorded after it blocks nothing. The `reveal` call stays mandatory: if it fails, for example as a first reveal after the deadline, the whole batch reverts. Once it succeeds the outer transaction succeeds whether or not `finalise` did, and a receipt does not show the per-call results: read the escrow's `orderStatus(orderId)` or its `Finalised` event to know whether the leg was paid.
 
 ## 3. Wire format
 
@@ -121,7 +121,7 @@ Let `now` be `block.timestamp`, `T` the deadline argument of a call, `r = reveal
 
 **Consequences**
 
-- A repeated or copied reveal, for a deadline already attested, succeeds and changes nothing. It never fails a batch.
+- A repeated or copied reveal, for a deadline already attested, succeeds and changes nothing, so a reveal that someone else landed first does not make the `reveal` call fail. The batch can still fail at its other call, for example at `finalise` if the order was already settled.
 - A reveal recorded in time (`r <= D`) can be attested for `D` at any later time, also after `D`. A settlement that failed can be retried.
 - A first reveal after `D` cannot be attested for `D`. It can name a later `T`; that records `r > D` and attests a fill for `T`, which the settler rejects.
 - Whoever submits a reveal, the filler in the context is credited.
@@ -153,30 +153,30 @@ Each escrow order uses its own chain's id, oracle and order id, so an attestatio
 Agreed off-chain before the user pays: the solver, the BTC amount, the VM order (inputs, `fillDeadline`, `expires`, the user's payee address), the hashlock, the solver's claim key `Kc`, the user's refund key `Kr` and the refund height `B`.
 
 1. Phase 1. The user makes the secret and pays the P2WSH script.
-2. Phase 1. The solver checks the Bitcoin lock (section 8), waits for the confirmations it requires, and opens the escrow order: `order.user` is the solver, the inputs are the tokens, the context names the user as filler.
+2. Phase 1. The solver checks the Bitcoin lock (section 8), waits for the confirmations it requires, reserves that lock for this one counter leg, and opens the escrow order: `order.user` is the solver, the inputs are the tokens, the context names the user as filler.
 3. Phase 2. The user checks the escrow order and, before its disclosure cutoff, submits reveal and finalise, itself or through a relayer. The user is paid the tokens.
 4. Phase 2. The solver reads the secret from the reveal (`SecretRevealed`, the calldata, or the mempool) and spends the claim branch before the user can refund.
 
 | Failure | What happens |
 | --- | --- |
-| The solver never locks | The user does not reveal. From block `B + 1` the user spends the refund branch. |
-| The user never reveals | After `fillDeadline` anyone attests the non-fill and refunds the escrow to the solver (or `refund` after `expires`). From `B + 1` the user refunds the BTC. |
+| The solver never locks | The user does not reveal. The user broadcasts the refund when the tip reaches `B`, for inclusion from block `B + 1`. |
+| The user never reveals | After `fillDeadline` anyone attests the non-fill and refunds the escrow to the solver (or `refund` after `expires`). The user broadcasts the BTC refund when the tip reaches `B`, for inclusion from block `B + 1`. |
 | The user reveals late | A first reveal after `fillDeadline` cannot be attested for it, and the secret is public. The solver refunds the escrow on the non-fill and can still claim the BTC until the user's refund confirms. The user loses the BTC. |
-| The solver claims late | From block `B + 1` the user can refund. Whichever spend confirms first wins. If the refund wins, the user keeps the BTC and the tokens. |
+| The solver claims late | The user's refund can be included from block `B + 1`. Whichever spend confirms first wins. If the refund wins, the user keeps the BTC and the tokens. |
 
 ### VM to BTC
 
 Agreed off-chain before the user opens: the solver, the VM order (inputs, `fillDeadline`, `expires`, the solver's payee address), the BTC amount, the hashlock, the user's claim key `Kc`, the solver's refund key `Kr` and `B`.
 
 1. Phase 1. The user makes the secret and opens the escrow order: `order.user` is the user, the context names the solver as filler.
-2. Phase 1. The solver checks the order (section 8), waits for the opening to be final, and pays the P2WSH script.
+2. Phase 1. The solver checks the order (section 8), waits for the opening to be final, reserves that order for this one counter leg, and pays the P2WSH script.
 3. Phase 2. The user checks the Bitcoin lock and, before its disclosure cutoff, broadcasts the claim. The secret is in its witness.
 4. Phase 2. The solver reads the secret from the Bitcoin mempool or chain and submits reveal and finalise on the VM chain before `fillDeadline`.
 
 | Failure | What happens |
 | --- | --- |
 | The solver never locks | The user does not claim. After `fillDeadline` anyone attests the non-fill and refunds the user. |
-| The user never claims | From block `B + 1` the solver refunds the BTC. After `fillDeadline` the user is refunded on the non-fill. The solver must refund promptly: the claim branch never expires. |
+| The user never claims | The solver broadcasts its prepared refund when the tip reaches `B`, for inclusion from block `B + 1`, and watches it to confirmation: the claim branch never expires. After `fillDeadline` the user is refunded on the non-fill. |
 | The user claims late | Near `B` the claim races the solver's refund. If the refund confirms first, the solver keeps the BTC and knows the secret, and can take the tokens if it reveals by `fillDeadline`. The user loses the tokens. |
 | The solver reveals late | A first reveal after `fillDeadline` cannot be attested for it. The user is refunded on the non-fill and keeps the BTC it claimed. The solver loses both. |
 
@@ -185,7 +185,7 @@ Agreed off-chain before the user opens: the solver, the VM order (inputs, `fillD
 Agreed off-chain before the user opens: the solver, both orders (inputs, `fillDeadline`, `expires`, the payee addresses) and the hashlock.
 
 1. Phase 1. The user makes the secret and opens the order on A: `order.user` is the user, the filler is the solver.
-2. Phase 1. The solver checks it, waits for finality on A, and opens the order on B: `order.user` is the solver, the filler is the user.
+2. Phase 1. The solver checks it, waits for finality on A, reserves it for this one counter leg, and opens the order on B: `order.user` is the solver, the filler is the user.
 3. Phase 2. The user checks the order on B and, before its disclosure cutoff, submits reveal and finalise on B, itself or through a relayer.
 4. Phase 2. The solver reads the secret from B and submits reveal and finalise on A before A's `fillDeadline`.
 
@@ -215,14 +215,14 @@ Between the legs, the long leg must outlast the short one by the time the second
 | Pair | Ordering |
 | --- | --- |
 | BTC to VM | The latest reveal on the VM chain is at `fillDeadline`. From then the solver needs time to see it, sign, and confirm its claim with fee bumps before block `B + 1` can be mined. Budget against fast Bitcoin blocks, which bring `B` sooner. |
-| VM to BTC | The user's claim must confirm before block `B + 1`, when the solver's refund becomes valid. The solver must refund promptly from `B + 1`, and still have time after the last moment the user's claim can confirm to reveal by the VM `fillDeadline`. Budget against slow Bitcoin blocks, which bring `B + 1` later. |
+| VM to BTC | The user's claim must confirm before the solver's refund, which can be included from block `B + 1`. The solver broadcasts its prepared refund when the tip reaches `B`. Until the refund confirms, a claim can still confirm, so the user's claim has no fixed last height. The VM `fillDeadline` is a risk budget: it should leave the solver time to reveal after a claim that confirms as late as the refund is expected to confirm, with its reorg margin. Budget against slow Bitcoin blocks, which bring `B + 1` later. |
 | VM to VM | B's `fillDeadline`, plus the time to see the reveal, the finality the solver requires on B, the time to land the reveal on A with retries, and clock differences between the chains, must come before A's `fillDeadline`. |
 
 On Bitcoin:
 
 - `B` is a block height, not a timestamp. Converting between them depends on block intervals, which vary; no fixed number of blocks is safe for a given time.
 - A refund with `nLockTime = B` is first valid in block `B + 1`.
-- The claim branch never expires. Until a refund confirms, a claim can still win. The party that holds `Kr` must refund promptly once `B + 1` is reached.
+- The claim branch never expires. Until a refund confirms, a claim can still win. The party that holds `Kr` signs the refund in advance, broadcasts it when the tip reaches `B` (its locktime then makes it eligible for inclusion in the next block), and budgets through its confirmation and its reorg margin.
 - Each party recomputes its remaining margin against the live tips of both chains before every action that discloses the secret or commits funds, and stops if it is not enough.
 
 ## 7. Bitcoin script
@@ -284,18 +284,18 @@ The other pushes are fixed: `01 20` pushes the number 32, `20` pushes the 32-byt
 
 **Claim witness**, first item to last: `[signature(Kc), secret, 01, witnessScript]`. The `01` selects the `OP_IF` branch.
 
-**Refund witness**, first item to last: `[signature(Kr), <empty>, witnessScript]`. The empty item selects the `OP_ELSE` branch. Consensus takes any true or false value as the selector; relay policy for P2WSH (minimal `OP_IF`) accepts only `01` and empty, so use exactly those.
+**Refund witness**, first item to last: `[signature(Kr), <empty>, witnessScript]`. The empty item selects the `OP_ELSE` branch. Consensus takes any true or false value as the selector; relay policy for P2WSH (minimal `OP_IF`) accepts only `01` and empty, so use exactly those. A refund witness with `00` in place of the empty item is valid by consensus (MINIMALIF is relay policy for witness v0), so a miner can include it; it still runs the refund branch under the timelock, so it gives the refund key nothing extra.
 
 **Transaction fields.**
 
 - Version 2.
-- The HTLC input's `nSequence` is `0xfffffffd`. The refund needs a value below `0xffffffff`, which enables `nLockTime`. In a version 2 transaction most such values also impose a BIP 68 relative lock; `0xfffffffd` has the disable bit set, so it imposes none, and it signals BIP 125 replaceability for fee bumps.
+- The HTLC input's `nSequence` is `0xfffffffd`. The refund needs a value below `0xffffffff`, which enables `nLockTime`. In a version 2 transaction BIP 68 reads the sequence as a relative lock unless bit 31 (the disable flag) is set; `0xfffffffd` has bit 31 set, so it imposes none, and it signals BIP 125 replaceability for fee bumps.
 - Claim: `nLockTime = 0`.
 - Refund: `nLockTime = B`. It is valid from block `B + 1`.
 
 **Signature.** BIP 143 digest with `SIGHASH_ALL`, `scriptCode` the witness script serialized with its CompactSize length, and the exact value in sats of the spent output. DER encoding with low S, followed by the sighash byte `01`. `SIGHASH_ALL` commits to the outputs, so a rebroadcast cannot redirect the payout.
 
-**Vectors.** `test/oracle/hashlock/vectors/htlc.json` holds scripts, programs, addresses and signed claim and refund transactions, including the heights above. `test/oracle/hashlock/vectors/oif.json` holds the context, output hash, fill and non-fill payload hashes and the attestation tuple, encoded without the repository's libraries. The vectors are generated by `test/oracle/hashlock/vectors/make_vectors.mjs`.
+**Vectors.** `test/oracle/hashlock/vectors/htlc.json` holds scripts, programs, addresses and signed claim and refund transactions, including the heights above. `test/oracle/hashlock/vectors/oif.json` holds the context, output hash, fill and non-fill payload hashes and the attestation tuple, encoded without the repository's libraries. The vectors are generated by `test/oracle/hashlock/vectors/make_vectors.mjs`. `oif.json` uses EVM-form identifiers only (oracle, settler and filler as zero-extended addresses, and an order id that is not derived from an order); each port adds its own fixtures, derived from a native order, with its native identifier encodings.
 
 ## 8. Client checks
 
@@ -324,19 +324,25 @@ Most of these checks are not enforced on chain. The ones that are (the origin ch
 - Rebuild the witness script from the agreed hashlock, `Kc`, `Kr` and `B` with the encoding of section 7, and its `scriptPubKey`. Do not rely on an address string.
 - The funding outpoint is unspent, pays exactly the agreed sats to that `scriptPubKey`, on the agreed network, with the confirmations your policy requires.
 - Your own key is in your branch (`Kc` if you claim, `Kr` if you refund) and you can sign a P2WSH spend of this script.
+- The funding transaction is not a coinbase transaction, or its output is already mature. A coinbase output cannot be spent until 100 blocks after its block. A lock that is not yet mature is rejected: a claim of it discloses the secret while it cannot be mined.
 - Enough blocks remain before `B` against the live tip.
+
+**Before funding a counter leg (solver)**
+
+- Make a durable, atomic reservation of the first leg before funding, keyed by `(network, txid, vout)` for a Bitcoin lock or `(chain, escrow, orderId)` for an escrow order. One first leg backs at most one counter leg: two accepted quotes, concurrent workers or a retry after an ambiguous broadcast must not fund a second one.
+- On a retry, find the counter leg already funded for that reservation and reuse it.
 
 **Before disclosing (user)**
 
 - The counter leg is still locked: the escrow order is `Deposited`, or the UTXO is unspent.
 - The time to your disclosure cutoff is enough, against the live clock or tip of every chain involved.
-- Prefer one transaction that reveals and settles. Use relayers that cannot redirect the payout, and more than one if one may withhold.
+- Prefer one transaction that reveals and settles. A relayer receives the secret before inclusion: hand the batch over before the cutoff, only to relayers trusted to submit it in time, and use the two-argument `finalise`, whose payee the relayer cannot change.
 
 **Watching (both)**
 
 - The party that settles second watches for the secret: `SecretRevealed` is indexed by `orderId` and `hashlock`; the Bitcoin claim carries it in its witness. It may appear in a mempool first.
 - An event does not show that an order exists or was settled. Read `orderStatus` and the escrow's `Finalised` and `Refunded` events.
-- The holder of `Kr` refunds promptly from block `B + 1`.
+- The holder of `Kr` broadcasts its prepared refund when the tip reaches `B`, for inclusion in block `B + 1`, and watches it to confirmation.
 - Keep the signed Bitcoin transactions and a way to raise their fee until they are final.
 
 ## 9. Loss cases
@@ -346,14 +352,16 @@ Most of these checks are not enforced on chain. The ones that are (the origin ch
 | The secret is public from its first broadcast | The party that discloses | A mempool, a dropped or reverted transaction, a reveal that lands after the deadline, a relayer, or an RPC simulation exposes it. The counterparty can settle its leg; the discloser's own settlement can still fail. | The disclosure cutoff and the checks before disclosing. Nothing on chain. |
 | A first reveal after `fillDeadline` | The party that discloses | It cannot be attested for the deadline; `attestNotFilled` for the deadline succeeds and the depositor is refunded, while the counterparty uses the secret on the other leg. | The disclosure cutoff. |
 | A timely reveal is not finalised before `expires` | The filler | After `expires`, `refund` and `finalise` race; a refund pays `order.user` although the fill is attested. | Reveal and finalise in one transaction that does not undo the reveal if `finalise` fails; the settlement interval; `expires > fillDeadline`. |
-| A purchase on the hookless escrow | The filler loses at most the purchase fee; the purchaser bears the rest | Until `expires`, while the order is `Deposited`, anyone can buy the order from the filler, before or after the reveal. The filler is paid the inputs at once, less the purchase fee, and the purchaser becomes the order owner. The fee is at most 1% of each input; the escrow's `owner()` schedules it and anyone can apply it 7 days later with `applyPurchaseFee`; with no owner it is 0. A purchaser that cannot receive a token blocks `finalise` (unless it signs a `finaliseWithSignature` to another destination) until `refund` after `expires`, which pays `order.user`. | An escrow with no owner removes the fee; purchases stay possible. Relayers use `finalise(order, solveParams)`, which resolves the owner when it runs. |
+| A purchase on the hookless escrow | The filler loses at most the purchase fee; the payer of the purchase bears the rest | While `now < expires` and the order is `Deposited`, anyone can buy the order from the filler, before or after the reveal. The caller pays the inputs and names the new order owner (`purchaser`), which need not be the caller. The filler is paid the inputs at once, less the purchase fee, and the nominated purchaser becomes the order owner. The fee is at most 1% of each input; the escrow's `owner()` schedules it and anyone can apply it 7 days later with `applyPurchaseFee`; with no owner it is 0. A purchaser that cannot receive a token blocks `finalise` (unless it signs a `finaliseWithSignature` to another destination) until `refund` after `expires`, which pays `order.user`. | An escrow with no owner removes the fee; purchases stay possible. Relayers use `finalise(order, solveParams)`, which resolves the owner when it runs. |
 | `finaliseWithSignature` | None beyond the signer's choice | With the order owner's signature, anyone can finalise to another destination with a callback. | Only the order owner can sign. |
 | More than one output | The filler | `finalise` needs a fill of every output; a non-fill of any output refunds the whole order. A second output the depositor never fills lets it refund after the secret is public. | The client check: exactly one output. |
 | A reused hashlock | The user | One disclosure settles every lock that uses the hashlock, including one in another swap. | A fresh secret for each swap. |
+| One first leg backs two counter legs | The solver | Two accepted quotes, concurrent workers or a retry after an ambiguous broadcast fund a second counter leg against the same first leg. The user's one disclosure can settle both counter legs; the solver collects the first leg once. | The solver's durable, atomic reservation of each first leg before funding, and reuse of the existing counter leg on retry. Nothing on chain. |
+| An immature coinbase funding output | The party that relies on the Bitcoin lock | A coinbase output cannot be spent until 100 blocks after its block. A claim can then not be mined in time, while broadcasting it already discloses the secret. | The client check: a non-coinbase funding output, or a mature one with the claim margin intact. |
 | A reorg of the chain where the secret is revealed | The party that disclosed | The reveal and the settlement can be undone while the secret stays public; included again after `fillDeadline`, the reveal no longer counts. | The disclosure cutoff leaves room; settle early. |
 | A reorg of a lock after the other party acted on it | The party that acted | A lock that a party relied on can disappear after it locked or disclosed. | Each party waits for the finality it requires before its next action. |
 | A reorg of a Bitcoin claim or refund | Either Bitcoin party | A claim can be replaced by a refund, or the reverse, near `B`. | Confirmations, margins against `B`, rebroadcast of the signed spend. |
-| A relayer withholds or delays | The party that relies on it | The relayer sees the secret and can hold the reveal past the deadline. It cannot change who is paid. | Hand over the secret before the cutoff; use several relayers or submit yourself. |
+| A relayer withholds or delays | The party that relies on it | The relayer receives the secret before inclusion: it can publish it, or hold the reveal past the deadline while the secret reaches the counterparty. With the two-argument `finalise` it cannot change who is paid. | Hand over the secret before the cutoff; use several relayers or submit yourself. |
 | The token or the receiver rejects the payment | The filler, or `order.user` on refund | `finalise` reverts while the transfer fails (a blocked address, a paused token, a contract that rejects native value). A recorded reveal still blocks `refundOnNonFill`; after `expires` `refund` can win. A refund that cannot be paid leaves the order open. | The client check that the payee can receive the tokens; the settlement interval. |
 | An encoding mismatch | The party that funds or discloses | A wrong hash (Keccak, double SHA-256, reversed bytes, hex text), another secret length, a context that is not 64 bytes, non-empty `callbackData`, a wrong oracle, settler or chain, or a filler in another form makes the legs incompatible: one can settle and the other cannot. An output that fails the oracle's checks can be neither revealed nor attested as not filled, and is refunded after `expires` only. | Rebuild every commitment from the agreed values before locking or disclosing; the vectors. |
 | The user does not reveal | The solver | The user holds an option until its cutoff: it can let the swap lapse. The solver's leg is locked until the deadline, or until `B` on Bitcoin. | Priced into the quote; short solver deadlines. Nothing on chain. |
@@ -380,14 +388,19 @@ A Solana or Soroban implementation of the oracle must keep these identical:
 
 - SHA-256 of exactly 32 raw secret bytes; a 32-byte secret.
 - The output: oracle and settler are the local oracle, `chainId` the local chain, empty `callbackData`, a 64-byte context `hashlock[32] || filler[32]` with no tag.
-- The payloads and their hashes: `FillDescription` with `solver = filler` and `timestamp` the named deadline, `NotFilledDescription` with the named deadline, as in section 3 and `STRUCTURE.md`.
+- The payloads and their hashes: `FillDescription` with `solver = filler` and `timestamp` the named deadline, `NotFilledDescription` with the named deadline, as in section 3.
 - The deadline rule of section 4: a first reveal needs `0 < now <= T` and records `now` once; a fill for `T` is attested if and only if the recorded time is at most `T`; a non-fill for `T` if and only if `now > T` and there is no recorded time at or before `T`. Repeats succeed without effect.
-- The recorded reveal time must never be read as missing while an order that depends on it can still settle. On Stellar it is a persistent entry, never a temporary one.
+- The deadline rule needs a chain clock in seconds that never decreases on one chain history: EVM `block.timestamp`, the Solana `Clock` sysvar's `unix_timestamp`, Soroban `env.ledger().timestamp()`. Each port states why its source has that property, converts it to seconds with checked arithmetic, rejects a negative value, and narrows it to `u32` only after comparing it with a `u32` deadline.
+- One canonical reveal record per `(orderId, outputHash)`, owned and validated by the oracle (on Solana an account at a fixed program-derived address owned by the oracle program). It must not be closed, replaced or recreated while an order that depends on it can still settle, and must never read as missing then.
+- The fill and non-fill attestations must also stay readable until the order has settled. `finalise` has no expiry check, so `expires` alone is not grounds to delete them.
+- On Stellar the reveal record and the attestations are persistent entries, never temporary ones. An archived entry is never read as missing, as for the Stellar settler's fill records. It is restored before or by the transaction that reads it: that transaction must list the entry for restoration and pay for it, or it fails. A reveal that fails this way has still made the secret public, so the client simulates against an endpoint it trusts (the simulation carries the secret) and restores first when in doubt.
 - The Bitcoin script of section 7, which does not depend on the contract chain.
 
 Native to each platform:
 
-- **The filler** is the local claimant in the form `STRUCTURE.md` defines: a zero-extended EVM address, a raw 32-byte Solana public key, or on Stellar the origin claimant commitment `keccak256("OIF.Stellar.Address.v1" || Address.to_xdr())`, with the native claimant supplied at settlement matching it. A Stellar recipient's raw key in that slot binds the wrong identifier.
+- **Identifiers** follow `STRUCTURE.md`, quoted: "Identifiers are 32 bytes. EVM addresses are left-padded with 12 zero bytes; Solana public keys retain their 32 raw bytes. Stellar tokens, settlers, and oracles use raw 32-byte contract IDs." Chain ids and amounts are 32 bytes and timestamps and deadlines 4 bytes, big-endian. The chain id is the one the local input settler takes for its own chain: on Solana and Stellar an assigned OIF chain id set at deployment, not a value read from the platform.
+- **The filler** is the local claimant in that chain's form: a zero-extended EVM address, a raw 32-byte Solana public key, or on Stellar the origin claimant commitment, quoted from `STRUCTURE.md`: "Stellar origin claimants use `keccak256("OIF.Stellar.Address.v1" || Address.to_xdr())`, where XDR is the canonical Soroban `ScVal::Address`, including the G/C type; the native claimant supplied to Stellar calls must match that commitment." A Stellar recipient's raw key in that slot binds the wrong identifier.
+- **Fixtures.** `oif.json` covers EVM identifiers only. Each port adds fixtures for its own order id, oracle identifier and filler (on Stellar: the account or contract address, the exact XDR preimage and the commitment), produced independently.
 - **The order id** is the input settler's own; the oracle carries it unchanged.
 - **Phase 2 on Solana** is two instructions in one transaction: reveal, then finalise (or attest the non-fill, then refund).
 - **Phase 2 on Soroban** allows one top-level contract invocation per transaction, so the two calls are composed by a contract: a combined entry in the escrow (reveal and finalise; attest the non-fill and refund), or a batcher contract that calls the oracle and then the escrow.
@@ -396,9 +409,9 @@ The Solana and Stellar implementations are not part of this repository.
 
 ## 12. Comparison with `BitcoinOracle`
 
-`BitcoinOracle` (same branch) proves a Bitcoin payment to an ordinary address against a light client on the contract chain.
+`BitcoinOracle` (same branch) proves a Bitcoin payment to an ordinary address against a light client. It can run on the input chain itself (direct mode) or on another chain, sending its attestations through a bridge oracle. The table compares its direct mode.
 
-| | `BitcoinOracle` | `HashlockOracle` |
+| | `BitcoinOracle` (direct mode) | `HashlockOracle` |
 | --- | --- | --- |
 | On the contract chain | A light client (`BtcPrism` or Citrea's) kept current by a header relayer; a collateral token for bonds | Nothing but the oracle and the escrow |
 | Bitcoin side | An exact payment to a script named in the output, claimed in advance and proven with confirmations | A P2WSH lock to an agreed script, claimed or refunded by its parties |
@@ -407,4 +420,4 @@ The Solana and Stellar implementations are not part of this repository.
 | Bitcoin reorgs | Bounded by the confirmations the output requires, checked by the oracle when the payment is proven; a later reorg does not revoke the attestation | Each party chooses its own confirmations; nothing on chain checks them |
 | Option to walk away | The payer can decline to pay after the claim; a `bf` claim then keeps the solver's tokens locked until `expires` | The user can decline to reveal until its cutoff; the solver's leg stays locked until its deadline |
 | Liveness | A relayer must prove the payment while the light client still serves the block | Each party must see the secret and settle its own leg in time, and the holder of `Kr` must refund |
-| Trust in a third party | The light client and its header supply | None for correctness; relayers only for gas |
+| Trust in a third party | The light client and its header supply | A relayer handed the reveal batch sees the secret first and is trusted to submit it in time; otherwise none |
