@@ -35,8 +35,7 @@ contract BitcoinOracleEscrowTest is Test {
     uint256 constant CLAIM_HEIGHT = 900_000;
     uint8 constant WINDOW = 6;
     uint256 constant WINDOW_END = CLAIM_HEIGHT + WINDOW;
-    uint64 constant MULTIPLIER = 1e10;
-    uint256 constant BOND = SATS_AMOUNT * MULTIPLIER;
+    uint96 constant BOND = uint96(SATS_AMOUNT * 1e10);
     uint256 constant INPUT = 1e18;
 
     uint32 constant OPEN_TIME = 1_800_000_000;
@@ -102,7 +101,7 @@ contract BitcoinOracleEscrowTest is Test {
             amount: SATS_AMOUNT,
             recipient: bytes32(PHASH),
             callbackData: hex"",
-            context: abi.encodePacked(bytes1(0xB0), WINDOW, _id(swapper), MULTIPLIER)
+            context: abi.encodePacked(bytes1(0xB0), WINDOW, _id(swapper), BOND)
         });
         uint256[2][] memory inputs = new uint256[2][](1);
         inputs[0] = [uint256(uint160(address(token))), INPUT];

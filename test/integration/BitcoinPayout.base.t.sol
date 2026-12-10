@@ -115,11 +115,11 @@ abstract contract BitcoinPayoutFixture is Test {
     /// @dev Height of the light client from which such a claim, on an output that asks for at most 5 confirmations,
     /// is closed if it is not proven: 8 blocks past its window.
     uint256 constant CLOSE_HEIGHT = 858624;
-    /// @dev A start time that never arrives: the output is exclusive for good.
+    /// @dev A start time after the fill deadline of every order of these tests: the output is exclusive for good.
     uint32 constant NEVER = type(uint32).max;
-    /// @dev Collateral per sat of a claim on an output that has a bond. The outputs that are exclusive to the user
-    /// have none unless a test says so.
-    uint64 constant COLLATERAL_MULTIPLIER = 1e12;
+    /// @dev Bond of a claim on an output that has one. The outputs that are exclusive to the user have none unless a
+    /// test says so.
+    uint96 constant BOND = 563_119e12;
 
     BtcPrism prism;
     BitcoinOracle bitcoinOracle;
@@ -261,15 +261,15 @@ abstract contract BitcoinPayoutFixture is Test {
     }
 
     /// @dev The context of an output that only `exclusiveFor` can be named the solver of, until `startTime`:
-    /// 0xbe | window (1) | bondRecipient (32) | multiplier (8) | exclusiveFor (32) | startTime (4).
+    /// 0xbe | window (1) | bondRecipient (32) | bondAmount (12) | exclusiveFor (32) | startTime (4).
     function _context(
         uint8 window,
         address bondRecipient,
-        uint64 multiplier,
+        uint96 bondAmount,
         bytes32 exclusiveFor,
         uint32 startTime
     ) internal pure returns (bytes memory) {
-        return abi.encodePacked(bytes1(0xbe), window, _id(bondRecipient), multiplier, exclusiveFor, startTime);
+        return abi.encodePacked(bytes1(0xbe), window, _id(bondRecipient), bondAmount, exclusiveFor, startTime);
     }
 
     /// @dev The context of an output a user pays: only `exclusiveFor` can be named the solver of its claim, the claim
@@ -304,11 +304,11 @@ abstract contract BitcoinPayoutFixture is Test {
     }
 
     /// @dev The context of an output anyone can claim for any solver, with a bond:
-    /// 0xb0 | window (1) | bondRecipient (32) | multiplier (8).
+    /// 0xb0 | window (1) | bondRecipient (32) | bondAmount (12).
     function _openContext(
         address bondRecipient
     ) internal pure returns (bytes memory) {
-        return abi.encodePacked(bytes1(0xb0), WINDOW, _id(bondRecipient), COLLATERAL_MULTIPLIER);
+        return abi.encodePacked(bytes1(0xb0), WINDOW, _id(bondRecipient), BOND);
     }
 
     /// @notice The output that `payment` pays: its script and its amount, to be proven by the oracle on this chain.
@@ -1105,13 +1105,12 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         address bondRecipient = makeAddr("bondRecipient");
         StandardOrder memory order = _order(_output(payment, _openContext(bondRecipient)), 0);
         MandateOutput memory output = order.outputs[0];
-        assertEq(output.context.length, 42);
+        assertEq(output.context.length, 46);
         bytes32 orderId = _orderId(order);
         address solverAccount = makeAddr("another address of the solver");
         _lock(order);
 
-        // 563,119 sats at 1e12 per sat.
-        uint256 collateralAmount = 563_119e12;
+        uint256 collateralAmount = BOND;
         collateral.mint(_solver(), collateralAmount);
         vm.prank(_solver());
         collateral.approve(address(bitcoinOracle), collateralAmount);
@@ -1140,7 +1139,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
 
     /// @dev An output that is exclusive to the user until a start time is open from then on. Once it has come anyone
     /// can claim the output in another name and is credited for the payment of the user. The start time of an order
-    /// a user pays has to be 0xffffffff, or the output unclosable, which has no start time.
+    /// a user pays has to be after its fill deadline, as 0xffffffff, or the output unclosable, which has no start time.
     function test_exclusive_output_with_a_start_time_pays_whoever_claims_from_then_on() external {
         Payment memory payment = _paymentA();
         uint32 startTime = CLAIM_TIME;

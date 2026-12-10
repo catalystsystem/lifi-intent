@@ -59,7 +59,7 @@ contract BitcoinOraclePrismTest is Test {
 
     uint256 constant ANCHOR_HEIGHT = BLOCK_HEIGHT - 1;
     uint8 constant WINDOW = 1;
-    uint64 constant MULTIPLIER = 1e10;
+    uint96 constant BOND = uint96(SATS_AMOUNT * 1e10);
 
     /// @dev Later than the timestamp of every header of the fixture.
     uint32 constant CLAIM_TIME = uint32(NEXT_BLOCK_TIME) + 1 days;
@@ -108,7 +108,7 @@ contract BitcoinOraclePrismTest is Test {
             amount: SATS_AMOUNT,
             recipient: bytes32(PHASH),
             callbackData: hex"",
-            context: abi.encodePacked(bytes1(0xB0), WINDOW, _id(user), MULTIPLIER)
+            context: abi.encodePacked(bytes1(0xB0), WINDOW, _id(user), BOND)
         });
     }
 
@@ -257,9 +257,8 @@ contract BitcoinOraclePrismTimeoutTest is Test {
     uint256 constant CLAIM_HEIGHT = ANCHOR_HEIGHT + 10;
     uint8 constant WINDOW = 6;
     uint256 constant WINDOW_END = CLAIM_HEIGHT + WINDOW;
-    uint64 constant MULTIPLIER = 1e10;
     uint256 constant AMOUNT = 100_000;
-    uint256 constant BOND = AMOUNT * MULTIPLIER;
+    uint96 constant BOND = uint96(AMOUNT * 1e10);
 
     /// @dev A clock later than every fixture header: submit rejects a header timestamped more than two hours ahead.
     uint32 constant CLAIM_TIME = 1_800_000_000;
@@ -351,7 +350,7 @@ contract BitcoinOraclePrismTimeoutTest is Test {
             amount: AMOUNT,
             recipient: keccak256("recipient"),
             callbackData: hex"",
-            context: abi.encodePacked(bytes1(0xB0), WINDOW, bytes32(uint256(uint160(user))), MULTIPLIER)
+            context: abi.encodePacked(bytes1(0xB0), WINDOW, bytes32(uint256(uint160(user))), BOND)
         });
     }
 

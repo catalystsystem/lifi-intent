@@ -23,8 +23,7 @@ contract BitcoinOracleHandler is Test {
 
     uint256 public constant NUM_ORDERS = 8;
     uint256 constant NUM_ACTORS = 3;
-    uint64 constant MULTIPLIER = 1e10;
-    uint256 constant BOND = SATS_AMOUNT * MULTIPLIER;
+    uint96 constant BOND = uint96(SATS_AMOUNT * 1e10);
     uint32 public constant START_TIME = 1_800_000_000;
     uint256 constant START_HEIGHT = 900_000;
 
@@ -92,8 +91,8 @@ contract BitcoinOracleHandler is Test {
         uint8 window = uint8(1 + order % 4);
         uint8 confirmations = uint8(1 + order % 3);
         bytes memory context = order % 2 == 0
-            ? abi.encodePacked(bytes1(0xB0), window, bytes32(uint256(uint160(BOND_RECIPIENT))), MULTIPLIER)
-            : abi.encodePacked(bytes1(0xB0), window, bytes32(0), uint64(0));
+            ? abi.encodePacked(bytes1(0xB0), window, bytes32(uint256(uint160(BOND_RECIPIENT))), BOND)
+            : abi.encodePacked(bytes1(0xB0), window, bytes32(0), uint96(0));
         return MandateOutput({
             oracle: OUTPUT_ORACLE,
             settler: bytes32(uint256(uint160(address(oracle)))),

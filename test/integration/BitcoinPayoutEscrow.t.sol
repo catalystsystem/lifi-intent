@@ -279,11 +279,10 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
     ) internal {
         // The relayer posts a bond with its claim, which the solver receives if the claim is not proven.
         MandateOutput memory output =
-            _output(_paymentA(), confirmations, _context(WINDOW, solver, COLLATERAL_MULTIPLIER, _id(user), NEVER));
+            _output(_paymentA(), confirmations, _context(WINDOW, solver, BOND, _id(user), NEVER));
         output.recipient = bytes32(bytes20(keccak256("a Bitcoin address that is never paid")));
         StandardOrder memory order = _order(output, 0);
-        // 563,119 sats at 1e12 per sat.
-        uint256 bond = 563_119e12;
+        uint256 bond = BOND;
         collateral.mint(relayer, bond);
         vm.prank(relayer);
         collateral.approve(address(bitcoinOracle), bond);
@@ -407,7 +406,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
     /// be closed: 858624.
     function _paidAndUnprovenAtTimeoutHeight() internal returns (StandardOrder memory order, bytes32 orderId) {
         order = _order(_output(_paymentA(), _closableContext(user)), 0);
-        assertEq(order.outputs[0].context.length, 78);
+        assertEq(order.outputs[0].context.length, 82);
         orderId = _lockAndClaim(order, user);
         // Payment A is in 858615, the first block of the window.
         _mineTo(858624);

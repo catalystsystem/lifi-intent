@@ -26,10 +26,10 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  *
  * Because of the above operation, the chain of this oracle needs to be encoded into MandateOutput: output.chainId. To
  * indicate the destination is Bitcoin the token is set to: BITCOIN_AS_TOKEN
- * Bitcoin addresses can encoded in at most 33 bytes: 32 bytes of script- or witnesshash or 20 bytes of pubkeyhash +
- * 1 byte of address type identification. Since the recipient is only 32 bytes the remaining byte (address type) will be
- * encoded in the token as the right most byte. Another byte of the token is used to set confirmations as a uint8.
- * The result is the token is: 30B: BITCOIN_AS_TOKEN | 1B: Confirmations | 1B: Address type.
+ * Bitcoin addresses can encoded in at most 33 bytes: 1 byte of address type identification and 32 bytes of script- or
+ * witnesshash or 20 bytes of pubkeyhash. Since the recipient is only 32 bytes the remaining byte (address type) will be
+ * encoded in the token as the right most byte. Another byte of the token is used to set confirmations as a uint8. The
+ * result is the token is: 30B: BITCOIN_AS_TOKEN | 1B: Confirmations | 1B: Address type.
  *
  * A Bitcoin payment does not say who made it or which order it fills. An output therefore has to be claimed before it
  * is paid. The claim records the solver, the time and the height of the light client. Only a payment in the window of
@@ -37,11 +37,28 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * claim. The proof attests the fill with the time of the claim. An output is claimed once: a claim cannot be given
  * up and the output cannot be claimed again.
  *
+ * The time of a fill is the time of the claim, and not the time of the payment or of the proof, for these reasons:
+ * - The fill deadline of an order can be short, which makes the refund of an order with an output that nobody claims
+ *   fast. The deadline only has to cover the claim, not the confirmations of the payment or the proof.
+ * - A short fill deadline also shortens the worst case wait of the user. The window of a claim starts at the deadline
+ *   at the latest, so an output that is claimed and not paid is closed sooner. An output of 0xBF  is the exception:
+ *   it waits for the order to expire.
+ * - A fill needs a time. It is part of the attestation: the input settler rejects a fill with a time after the fill
+ *   deadline of the order, and uses the time to decide whether an order was purchased in time.
+ * - The time of a Bitcoin block is not on the clock of this chain. It is set by the miner of the block: above the
+ *   median of the 11 blocks before it and at most 2 hours ahead of the clock of the nodes that accept it.
+ * - The time of the proof is later than the payment by its confirmations. A payment made in time could be attested as
+ *   late.
+ * The fill deadline of an order therefore bounds the claim and not the payment: for a claim made at the deadline, a
+ * payment in the window of blocks above the height of the claim can still be proven and inputs be paid.
+ *
  * The context of an output is one of 3, each of 1 exact length. Integers are big-endian.
- * - Open outputs: 0xB0 | window (1) | bondRecipient (32) | multiplier (8). Anyone can claim for any solver.
- * - Exclusive outputs: 0xBE | window (1) | bondRecipient (32) | multiplier (8) | exclusiveFor (32) | startTime (4).
- *   Before startTime only a claim that names exclusiveFor as the solver is accepted, from any caller. A startTime of
- *   0xffffffff makes the output exclusive for good.
+ * - Open outputs: 0xB0 | window (1) | bondRecipient (32) | bondAmount (12). Anyone can claim for any solver.
+ * - Exclusive outputs: 0xBE | window (1) | bondRecipient (32) | bondAmount (12) | exclusiveFor (32) | startTime (4).
+ *   Before startTime only a claim that names exclusiveFor as the solver is accepted, from any caller. No startTime is
+ *   special. To make the output exclusive for good, set startTime far enough in the future, for example 0xffffffff.
+ *   A startTime after the fill deadline of the order is enough: the input settler does not accept a fill claimed
+ *   after that deadline.
  * - Unclosable outputs: 0xBF | window (1) | exclusiveFor (32). Only a claim that names exclusiveFor as the solver is
  *   accepted, at any time and from any caller. The claim takes no bond and is never closed: the output is proven or
  *   stays claimed, and whoever relies on a non-fill of it waits for the order to expire. It is for an output paid by
@@ -51,9 +68,9 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * Any other context is rejected, the empty context included. Auction contexts are not supported: a payment has to be
  * of exactly output.amount.
  * - window is the number of Bitcoin blocks after the height of the claim in which the payment has to be. 1 to 255.
- * - multiplier * output.amount of COLLATERAL_TOKEN is the bond the caller of claim provides. 0 is no bond: anyone can
- *   then claim the output for the cost of gas and leave it unpaid. Only a payment proven for the solver of that
- *   claim fills the output from then on.
+ * - bondAmount of COLLATERAL_TOKEN is the bond the caller of claim provides. It is an amount of the token as it is,
+ *   and does not follow output.amount. 0 is no bond: anyone can then claim the output for the cost of gas and leave
+ *   it unpaid. Only a payment proven for the solver of that claim fills the output from then on.
  * - bondRecipient receives the bond of a claim that is not proven. It is an address of this chain as an identifier,
  *   and has to be able to receive COLLATERAL_TOKEN. A bond sent to this contract stays here.
  *
@@ -74,7 +91,8 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * Nothing ties a payment to an order: any payment of output.amount to the output's script in the window proves every
  * output that names them and is claimed. A Bitcoin address has to be used for 1 order only.
  *
- * COLLATERAL_TOKEN has to transfer exactly the amount asked for and must not change balances on its own.
+ * COLLATERAL_TOKEN has to transfer exactly the amount asked for and must not change balances on its own. Neither is
+ * checked: with a token that delivers less than a claim asks for, the bonds held do not cover the bonds owed.
  *
  * A bond is sent by the call that settles it: verify sends it to whoever claimed and attestNotFilled sends it when it
  * closes a claim. Nothing is sent, and the token is not called, for a bond of 0. If the token refuses to pay the
@@ -92,8 +110,6 @@ contract BitcoinOracle is BaseInputOracle {
     error AlreadyFilled();
     error BadAmount();
     error BadTokenFormat();
-    /// @dev The bond did not arrive in full.
-    error CollateralNotReceived();
     /// @dev Before its start time an exclusive output can only be claimed for exclusiveFor.
     error ExclusiveTo(bytes32 exclusiveFor);
     /// @dev The fill deadline named by the caller has passed.
@@ -146,12 +162,12 @@ contract BitcoinOracle is BaseInputOracle {
     /// This also standardizes support for other light clients coins (Lightcoin 0x1C?)
     bytes30 constant BITCOIN_AS_TOKEN = 0x000000000000000000000000BC0000000000000000000000000000000000;
 
-    /// @dev Context of an open output: 0xB0 | window (1) | bondRecipient (32) | multiplier (8).
+    /// @dev Context of an open output: 0xB0 | window (1) | bondRecipient (32) | bondAmount (12).
     bytes1 constant OPEN_OUTPUT = 0xB0;
-    uint256 constant OPEN_OUTPUT_LENGTH = 42;
+    uint256 constant OPEN_OUTPUT_LENGTH = 46;
     /// @dev Context of an exclusive output: the open context | exclusiveFor (32) | startTime (4).
     bytes1 constant EXCLUSIVE_OUTPUT = 0xBE;
-    uint256 constant EXCLUSIVE_OUTPUT_LENGTH = 78;
+    uint256 constant EXCLUSIVE_OUTPUT_LENGTH = 82;
     /// @dev Context of an unclosable output: 0xBF | window (1) | exclusiveFor (32). It has no bond.
     bytes1 constant UNCLOSABLE_OUTPUT = 0xBF;
     uint256 constant UNCLOSABLE_OUTPUT_LENGTH = 34;
@@ -215,18 +231,18 @@ contract BitcoinOracle is BaseInputOracle {
 
     /**
      * @notice Decodes the context of an output. Reverts unless the context is one of:
-     * - 0xB0 | window (1) | bondRecipient (32) | multiplier (8): open output.
-     * - 0xBE | window (1) | bondRecipient (32) | multiplier (8) | exclusiveFor (32) | startTime (4): before startTime
-     *   the output can only be claimed for exclusiveFor.
+     * - 0xB0 | window (1) | bondRecipient (32) | bondAmount (12): open output.
+     * - 0xBE | window (1) | bondRecipient (32) | bondAmount (12) | exclusiveFor (32) | startTime (4): before
+     *   startTime the output can only be claimed for exclusiveFor.
      * - 0xBF | window (1) | exclusiveFor (32): the output can only be claimed for exclusiveFor, has no bond and its
      *   claim is not closed.
      * @param context Output context to be decoded.
      * @return window Number of blocks after the height of the claim in which the payment has to be. Not 0.
-     * @return bondRecipient Receiver of the bond of a claim that is not proven. Not 0 if multiplier is not 0.
-     * @return multiplier Collateral multiplier of a claim on the output. 0 is no bond.
+     * @return bondRecipient Receiver of the bond of a claim that is not proven. Not 0 if bondAmount is not 0.
+     * @return bondAmount Amount of the collateral token a claim on the output takes as its bond. 0 is no bond.
      * @return exclusiveFor Only solver a claim can name before exclusiveUntil. 0 for open outputs.
      * @return exclusiveUntil Timestamp from which any solver can be named. 0 for open outputs and type(uint256).max
-     * for outputs that never open.
+     * for unclosable outputs.
      */
     function _readContext(
         bytes calldata context
@@ -236,7 +252,7 @@ contract BitcoinOracle is BaseInputOracle {
         returns (
             uint256 window,
             bytes32 bondRecipient,
-            uint256 multiplier,
+            uint256 bondAmount,
             bytes32 exclusiveFor,
             uint256 exclusiveUntil
         )
@@ -249,10 +265,9 @@ contract BitcoinOracle is BaseInputOracle {
             if (contextLength != OPEN_OUTPUT_LENGTH) revert UnsupportedContext();
         } else if (outputType == EXCLUSIVE_OUTPUT) {
             if (contextLength != EXCLUSIVE_OUTPUT_LENGTH) revert UnsupportedContext();
-            exclusiveFor = bytes32(context[42:74]);
+            exclusiveFor = bytes32(context[46:78]);
             if (exclusiveFor == bytes32(0)) revert ZeroValue();
-            uint32 startTime = uint32(bytes4(context[74:78]));
-            exclusiveUntil = startTime == type(uint32).max ? type(uint256).max : startTime;
+            exclusiveUntil = uint32(bytes4(context[78:82]));
         } else if (outputType == UNCLOSABLE_OUTPUT) {
             if (contextLength != UNCLOSABLE_OUTPUT_LENGTH) revert UnsupportedContext();
             exclusiveFor = bytes32(context[2:34]);
@@ -267,10 +282,10 @@ contract BitcoinOracle is BaseInputOracle {
         // An unclosable output has no bond.
         if (outputType == UNCLOSABLE_OUTPUT) return (window, bytes32(0), 0, exclusiveFor, exclusiveUntil);
         bondRecipient = bytes32(context[2:34]);
-        multiplier = uint64(bytes8(context[34:42]));
+        bondAmount = uint96(bytes12(context[34:46]));
         // The bond is sent to an address of this chain.
         LibAddress.validatedCleanAddress(uint256(bondRecipient));
-        if (multiplier != 0 && bondRecipient == bytes32(0)) revert ZeroValue();
+        if (bondAmount != 0 && bondRecipient == bytes32(0)) revert ZeroValue();
     }
 
     //--- Bitcoin Helpers ---//
@@ -435,7 +450,7 @@ contract BitcoinOracle is BaseInputOracle {
      * the light client.
      * @dev Anyone can claim, for any solver. Before the start time of an exclusive output, and at any time for an
      * unclosable output, the solver has to be its exclusiveFor. An output is claimed once.
-     * The caller provides output.amount * multiplier of the collateral token. It is returned if the fill is proven.
+     * The caller provides the bondAmount of the output in the collateral token. It is returned if the fill is proven.
      * An unclosable output takes none.
      * @param solver Identifier to set as the solver.
      * @param orderId Input chain order identifier.
@@ -456,7 +471,7 @@ contract BitcoinOracle is BaseInputOracle {
         OutputVerificationLib._isThisOutputSettler(output.settler);
         if (block.timestamp > fillDeadline) revert FillDeadline();
 
-        (,, uint256 multiplier, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
+        (,, uint256 bondAmount, bytes32 exclusiveFor, uint256 exclusiveUntil) = _readContext(output.context);
         if (block.timestamp < exclusiveUntil && solver != exclusiveFor) revert ExclusiveTo(exclusiveFor);
 
         bytes32 outputId = _outputIdentifier(output);
@@ -471,12 +486,7 @@ contract BitcoinOracle is BaseInputOracle {
         claimedOrder.status = Status.Claimed;
         // The above lines acts as a local re-entry guard. External calls are now allowed.
 
-        uint256 collateralAmount = output.amount * multiplier;
-        if (collateralAmount != 0) {
-            uint256 expectedBalance = COLLATERAL_TOKEN.balanceOf(address(this)) + collateralAmount;
-            SafeERC20.safeTransferFrom(COLLATERAL_TOKEN, msg.sender, address(this), collateralAmount);
-            if (COLLATERAL_TOKEN.balanceOf(address(this)) != expectedBalance) revert CollateralNotReceived();
-        }
+        if (bondAmount != 0) SafeERC20.safeTransferFrom(COLLATERAL_TOKEN, msg.sender, address(this), bondAmount);
 
         emit OutputClaimed(orderId, outputId, solver);
     }
@@ -511,7 +521,7 @@ contract BitcoinOracle is BaseInputOracle {
             }
         }
 
-        (uint256 window,, uint256 multiplier,,) = _readContext(output.context);
+        (uint256 window,, uint256 bondAmount,,) = _readContext(output.context);
         {
             uint256 claimHeight = claimedOrder.claimHeight;
             if (blockNum <= claimHeight || blockNum > claimHeight + window) {
@@ -533,7 +543,7 @@ contract BitcoinOracle is BaseInputOracle {
         emit OutputVerified(inclusionProof.txId);
 
         // The output is filled and attested. The external call is last.
-        _sendCollateral(claimedOrder.claimant, output.amount * multiplier);
+        _sendCollateral(claimedOrder.claimant, bondAmount);
     }
 
     // --- Non-Fill --- //
@@ -562,7 +572,7 @@ contract BitcoinOracle is BaseInputOracle {
         OutputVerificationLib._isThisOutputSettler(output.settler);
         if (block.timestamp <= fillDeadline) revert FillDeadlineNotPassed();
 
-        (uint256 window, bytes32 bondRecipient, uint256 multiplier,,) = _readContext(output.context);
+        (uint256 window, bytes32 bondRecipient, uint256 bondAmount,,) = _readContext(output.context);
 
         ClaimedOrder storage claimedOrder = _claimedOrder[orderId][_outputIdentifier(output)];
         Status status = claimedOrder.status;
@@ -590,7 +600,7 @@ contract BitcoinOracle is BaseInputOracle {
         emit OutputNotFilled(orderId, output, fillDeadline);
 
         // The claim is closed and the non-fill attested. The external call is last.
-        if (closes) _sendCollateral(address(uint160(uint256(bondRecipient))), output.amount * multiplier);
+        if (closes) _sendCollateral(address(uint160(uint256(bondRecipient))), bondAmount);
     }
 
     // --- Collateral --- //

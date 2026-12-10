@@ -38,8 +38,7 @@ abstract contract BitcoinOracleBaseTest is Test {
     uint256 constant CLAIM_HEIGHT = 900_000;
     uint8 constant WINDOW = 6;
     uint256 constant WINDOW_END = CLAIM_HEIGHT + WINDOW;
-    uint64 constant MULTIPLIER = 1e10;
-    uint256 constant BOND = SATS_AMOUNT * MULTIPLIER;
+    uint96 constant BOND = uint96(SATS_AMOUNT * 1e10);
 
     /// @dev Unrelated to the timestamps of the Bitcoin blocks: the oracle reads none.
     uint32 constant CLAIM_TIME = 1_800_000_000;
@@ -98,20 +97,20 @@ abstract contract BitcoinOracleBaseTest is Test {
     function _open(
         uint8 window,
         bytes32 bondRecipient,
-        uint64 multiplier
+        uint96 bondAmount
     ) internal pure returns (bytes memory) {
-        return abi.encodePacked(bytes1(0xB0), window, bondRecipient, multiplier);
+        return abi.encodePacked(bytes1(0xB0), window, bondRecipient, bondAmount);
     }
 
     function _open() internal view returns (bytes memory) {
-        return _open(WINDOW, _id(user), MULTIPLIER);
+        return _open(WINDOW, _id(user), BOND);
     }
 
     function _exclusive(
         bytes32 exclusiveFor,
         uint32 startTime
     ) internal view returns (bytes memory) {
-        return abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), MULTIPLIER, exclusiveFor, startTime);
+        return abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), BOND, exclusiveFor, startTime);
     }
 
     function _unclosable(
@@ -265,16 +264,16 @@ abstract contract BitcoinOracleBaseTest is Test {
 
         bytes[6] memory contexts = [
             abi.encodePacked(open, bytes1(0)),
-            abi.encodePacked(bytes1(0xB0), WINDOW, _id(user), bytes7(uint56(MULTIPLIER))),
+            abi.encodePacked(bytes1(0xB0), WINDOW, _id(user), bytes11(uint88(BOND))),
             abi.encodePacked(exclusive, bytes1(0)),
-            abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), MULTIPLIER, solver, bytes3(0)),
+            abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), BOND, solver, bytes3(0)),
             abi.encodePacked(_unclosable(), bytes1(0)),
             abi.encodePacked(bytes1(0xBF), WINDOW, bytes31(solver))
         ];
-        assertEq(contexts[0].length, 43);
-        assertEq(contexts[1].length, 41);
-        assertEq(contexts[2].length, 79);
-        assertEq(contexts[3].length, 77);
+        assertEq(contexts[0].length, 47);
+        assertEq(contexts[1].length, 45);
+        assertEq(contexts[2].length, 83);
+        assertEq(contexts[3].length, 81);
         assertEq(contexts[4].length, 35);
         assertEq(contexts[5].length, 33);
 
@@ -287,10 +286,13 @@ abstract contract BitcoinOracleBaseTest is Test {
 
     /// @notice The empty context and the contexts of the output settlers and of earlier versions are not accepted.
     function test_revert_context_of_other_settlers() external {
-        bytes[6] memory contexts = [
+        bytes[8] memory contexts = [
             bytes(hex""),
             hex"00",
-            abi.encodePacked(bytes1(0xB0), MULTIPLIER),
+            abi.encodePacked(bytes1(0xB0), uint64(1e10)),
+            // The contexts that had a multiplier of 8 bytes where the bond amount is.
+            abi.encodePacked(bytes1(0xB0), WINDOW, _id(user), uint64(1e10)),
+            abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), uint64(1e10), solver, CLAIM_TIME),
             abi.encodePacked(bytes1(0xe0), solver, CLAIM_TIME),
             abi.encodePacked(bytes1(0xef), solver),
             abi.encodePacked(bytes1(0x01), uint32(1), uint32(2), uint256(3), uint256(4))
@@ -308,8 +310,8 @@ abstract contract BitcoinOracleBaseTest is Test {
     ) external {
         vm.assume(outputType != 0xB0 && outputType != 0xBE);
         bytes memory context = long
-            ? abi.encodePacked(outputType, WINDOW, _id(user), MULTIPLIER, solver, CLAIM_TIME)
-            : abi.encodePacked(outputType, WINDOW, _id(user), MULTIPLIER);
+            ? abi.encodePacked(outputType, WINDOW, _id(user), BOND, solver, CLAIM_TIME)
+            : abi.encodePacked(outputType, WINDOW, _id(user), BOND);
 
         MandateOutput memory output = _output(context);
         vm.expectRevert(BitcoinOracle.UnsupportedContext.selector);
@@ -317,13 +319,13 @@ abstract contract BitcoinOracleBaseTest is Test {
     }
 
     function test_revert_context_window_zero() external {
-        MandateOutput memory output = _output(_open(0, _id(user), MULTIPLIER));
+        MandateOutput memory output = _output(_open(0, _id(user), BOND));
         vm.expectRevert(BitcoinOracle.ZeroValue.selector);
         _claim(output);
     }
 
     function test_revert_context_bond_without_recipient() external {
-        MandateOutput memory output = _output(_open(WINDOW, bytes32(0), MULTIPLIER));
+        MandateOutput memory output = _output(_open(WINDOW, bytes32(0), BOND));
         vm.expectRevert(BitcoinOracle.ZeroValue.selector);
         _claim(output);
     }
@@ -393,6 +395,25 @@ abstract contract BitcoinOracleBaseTest is Test {
 
         assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Claimed));
         assertEq(token.balanceOf(address(oracle)), 0);
+    }
+
+    /// @notice The bond is the amount of the context and not a multiple of the amount of the output: all 12 bytes of
+    /// it are taken by the claim and sent back by the proof.
+    function test_claim_and_verify_bond_is_the_amount_of_the_context(
+        uint96 bondAmount
+    ) external {
+        bondAmount = uint96(bound(bondAmount, uint256(type(uint64).max) + 1, type(uint96).max));
+        MandateOutput memory output = _output(_open(WINDOW, _id(user), bondAmount));
+        token.mint(claimant, bondAmount);
+
+        _claim(output);
+        assertEq(token.balanceOf(address(oracle)), bondAmount);
+        assertEq(token.balanceOf(claimant), BOND);
+
+        _mine(WINDOW_END, WINDOW_END);
+        _verify(output, WINDOW_END);
+        assertEq(token.balanceOf(address(oracle)), 0);
+        assertEq(token.balanceOf(claimant), uint256(BOND) + bondAmount);
     }
 
     function test_claim_at_the_deadline() external {
@@ -477,14 +498,6 @@ abstract contract BitcoinOracleBaseTest is Test {
         _claim(output);
     }
 
-    function test_revert_claim_bond_not_received() external {
-        MandateOutput memory output = _output();
-        // The token reports success and moves nothing.
-        vm.mockCall(address(token), abi.encodeWithSelector(IERC20.transferFrom.selector), abi.encode(true));
-        vm.expectRevert(BitcoinOracle.CollateralNotReceived.selector);
-        _claim(output);
-    }
-
     function test_revert_claim_height_above_uint32() external {
         MandateOutput memory output = _output();
         uint256 height = uint256(type(uint32).max) + 1;
@@ -556,18 +569,23 @@ abstract contract BitcoinOracleBaseTest is Test {
         assertEq(solver_, otherSolver);
     }
 
-    /// @notice A start time of 0xffffffff never arrives.
-    function test_revert_claim_exclusive_for_good() external {
+    /// @notice A start time of 0xffffffff is a start time as any other: the output is exclusive until that second and
+    /// open from it.
+    function test_claim_exclusive_with_the_largest_start_time() external {
         bytes32 exclusiveFor = keccak256("exclusiveFor");
         MandateOutput memory output = _output(_exclusive(exclusiveFor, type(uint32).max));
 
-        vm.warp(type(uint32).max);
+        vm.warp(uint256(type(uint32).max) - 1);
         vm.expectRevert(abi.encodeWithSelector(BitcoinOracle.ExclusiveTo.selector, exclusiveFor));
         vm.prank(claimant);
         oracle.claim(solver, orderId, output, type(uint32).max);
 
+        vm.warp(type(uint32).max);
         vm.prank(claimant);
-        oracle.claim(exclusiveFor, orderId, output, type(uint32).max);
+        oracle.claim(solver, orderId, output, type(uint32).max);
+
+        (bytes32 solver_,,,,) = oracle._claimedOrder(orderId, oracle.outputIdentifier(output));
+        assertEq(solver_, solver);
     }
 
     // --- Proof --- //
