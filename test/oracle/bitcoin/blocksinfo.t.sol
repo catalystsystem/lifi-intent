@@ -7,7 +7,10 @@ pragma solidity ^0.8.26;
 uint120 constant BLOCK_HEIGHT = 858615;
 bytes32 constant BLOCK_HASH = 0x00000000000000000000dd1ee5ffff1b823029ccb49ad30395d085d51f531d03;
 uint120 constant BLOCK_TIME = 1724746618;
-uint256 constant EXPECTED_TARGET = 0x000000000000000000033d760000000000000000000000000000000000000000;
+// The bits of BLOCK_HEADER, in the byte order of a header.
+bytes4 constant BLOCK_BITS = hex"763d0317";
+// The time of block #856800, the first of the anchor's difficulty period.
+uint32 constant PERIOD_START_TIME = 1723679961;
 uint120 constant PREV_BLOCK_TIME = 1724746618 - 1272;
 
 // The transaction to be verified is TX #f1051a6d34f90d86f11587773334c29811634c4027fcf8e979da9a652ba29cfb
