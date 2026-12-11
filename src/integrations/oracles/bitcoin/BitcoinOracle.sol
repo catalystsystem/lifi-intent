@@ -32,16 +32,16 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  * result is the token is: 30B: BITCOIN_AS_TOKEN | 1B: Confirmations | 1B: Address type.
  *
  * A Bitcoin payment does not say who made it or which order it fills. An output therefore has to be claimed before it
- * is paid. The claim records the solver, the time and the height of the light client. Only a payment in the window of
- * blocks above that height can be proven, also a block that was mined and had not reached the light client at the
- * claim. The proof attests the fill with the time of the claim. An output is claimed once: a claim cannot be given
- * up and the output cannot be claimed again.
+ * is paid. The claim records the solver, `block.timestamp`, and the height of the light client. Only a payment in the
+ * window of blocks above that height can be proven, also a block that was mined and had not reached the light client
+ * at the claim. The proof attests the fill with the time of the claim. An output is claimed once: a claim cannot be
+ * given up and the output cannot be claimed again.
  *
  * The time of a fill is the time of the claim, and not the time of the payment or of the proof, for these reasons:
  * - The fill deadline of an order can be short, which makes the refund of an order with an output that nobody claims
  *   fast. The deadline only has to cover the claim, not the confirmations of the payment or the proof.
  * - A short fill deadline also shortens the worst case wait of the user. The window of a claim starts at the deadline
- *   at the latest, so an output that is claimed and not paid is closed sooner. An output of 0xBF  is the exception:
+ *   at the latest, so an output that is claimed and not paid is closed sooner. Output type 0xBF is the exception:
  *   it waits for the order to expire.
  * - A fill needs a time. It is part of the attestation: the input settler rejects a fill with a time after the fill
  *   deadline of the order, and uses the time to decide whether an order was purchased in time.
@@ -64,7 +64,8 @@ import { BaseInputOracle } from "../../../oracles/BaseInputOracle.sol";
  *   stays claimed, and whoever relies on a non-fill of it waits for the order to expire. It is for an output paid by
  *   a party that cannot prove the payment itself, as a user with a Bitcoin wallet: a proof is not cut off by a
  *   non-fill, and can be given for as long as the light client serves the block of the payment. Anyone can make the
- *   claim for the cost of gas, also if no payment follows.
+ *   claim for the cost of gas, also if no payment follows. It also serves strictly exclusive orders, as one where the
+ *   user is the solver: the user may not be fast, and anyone can make the claim for them.
  * Any other context is rejected, the empty context included. Auction contexts are not supported: a payment has to be
  * of exactly output.amount.
  * - window is the number of Bitcoin blocks after the height of the claim in which the payment has to be. 1 to 255.
@@ -159,7 +160,7 @@ contract BitcoinOracle is BaseInputOracle {
 
     /// @notice The Bitcoin Identifier (0xBC) is set in the 20'th byte (from right). This ensures
     /// implementations that are only reading the last 20 bytes, still notice this is a Bitcoin address.
-    /// This also standardizes support for other light clients coins (Lightcoin 0x1C?)
+    /// Other lightclient coins may replace this identifier (Lightcoin 0x1C?)
     bytes30 constant BITCOIN_AS_TOKEN = 0x000000000000000000000000BC0000000000000000000000000000000000;
 
     /// @dev Context of an open output: 0xB0 | window (1) | bondRecipient (32) | bondAmount (12).
@@ -178,8 +179,12 @@ contract BitcoinOracle is BaseInputOracle {
     uint256 public constant TIMEOUT_CONFIRMATION_MARGIN = 3;
 
     address public immutable LIGHT_CLIENT;
+    /// @dev Cannot be a rebalancing or fee charging token.
     IERC20 public immutable COLLATERAL_TOKEN;
 
+    /**
+     * @param collateralToken Cannot be a rebalancing or fee charging token.
+     */
     constructor(
         address _lightClient,
         address collateralToken
