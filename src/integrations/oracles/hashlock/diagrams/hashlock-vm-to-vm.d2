@@ -1,0 +1,82 @@
+# Hashlock swap: VM chain A -> VM chain B (no messaging oracle)
+#
+# The user makes the secret and locks first on chain A, in an escrow order whose
+# output names the SOLVER as filler. The solver then escrows on chain B, in an
+# order whose output names the USER as filler. Both outputs carry the same
+# hashlock. The user's reveal on B pays the user and makes the secret public;
+# the solver reveals it on A and is paid. A is the long leg, B the short one.
+# Nothing passes between the chains but the 32-byte secret.
+#
+# Render:  d2 --theme 0 src/integrations/oracles/hashlock/diagrams/hashlock-vm-to-vm.d2 hashlock-vm-to-vm.svg
+#
+# Phase 1 is only locks: nothing calls an oracle. Every oracle call is in
+# phase 2, batched with the escrow call it enables.
+# See src/integrations/oracles/hashlock/README.md and HashlockOracle.sol
+# and src/input/hookless/HooklessInputSettlerEscrow.sol.
+#
+# [A] and [B] mark contracts on each chain: one oracle and one hookless escrow
+# per chain.
+
+shape: sequence_diagram
+
+user: "User\n(makes the secret)"
+escrowA: "Hookless Escrow\n[A]"
+oracleA: "Hashlock Oracle\n[A]"
+solver: "Solver"
+oracleB: "Hashlock Oracle\n[B]"
+escrowB: "Hookless Escrow\n[B]"
+
+agree: "0. Agreed off-chain" {
+  user -> solver: "hashlock = SHA-256(secret), both orders, the user's payee on B"
+  solver -> user: "the solver's payee on A"
+  user.secret: "The secret is 32 random bytes made in the user's client.\nIt goes to nobody until the counter leg is checked: then only\nin the reveal, to the chain or to a relayer trusted to submit it."
+}
+
+phase1: "Phase 1: locks (no oracle call)" {
+  user -> escrowA: "1. open(orderA): inputs on A,\ncontext = hashlock | solver, inputOracle = oracle A"
+  solver -> escrowA: "2. Check: order id, Deposited and final,\none output, oracle, filler, inputs, deadlines;\nreserve it for this one counter leg"
+  solver -> escrowB: "3. open(orderB): inputs on B,\ncontext = hashlock | user, inputOracle = oracle B"
+  user -> escrowB: "4. Check the same for order B"
+}
+
+phase2: "Phase 2: settlement" {
+  user -> oracleB: "5a. Before the cutoff: reveal(idB, outputB, secret, fillDeadlineB)"
+  user -> escrowB: "5b. finalise(orderB, [(fillDeadlineB, user)])"
+  escrowB -> oracleB: "5c. efficientRequireProven"
+  escrowB -> user: "5d. Inputs on B to the order owner (the user, or its purchaser)"
+  solver -> oracleB: "6. Read the secret: SecretRevealed, calldata or mempool"
+  solver -> oracleA: "7a. reveal(idA, outputA, secret, fillDeadlineA)"
+  solver -> escrowA: "7b. finalise(orderA, [(fillDeadlineA, solver)])"
+  escrowA -> oracleA: "7c. efficientRequireProven"
+  escrowA -> solver: "7d. Inputs on A to the order owner (the solver, or its purchaser)"
+  oracleA.margin: "fillDeadlineB + observation + finality on B\n+ inclusion and retries on A + clock differences\nmust come before fillDeadlineA."
+}
+
+nonfill: "Phase 2, not paid: the user never reveals" {
+  solver -> oracleB: "after fillDeadlineB: attestNotFilled(idB, outputB, fillDeadlineB)" {
+    style.stroke-dash: 3
+    style.stroke: "#bf2e2e"
+  }
+  solver -> escrowB: "refundOnNonFill(orderB, 0): inputs back to the solver" {
+    style.stroke: "#bf2e2e"
+  }
+  user -> oracleA: "after fillDeadlineA: attestNotFilled(idA, outputA, fillDeadlineA)" {
+    style.stroke-dash: 3
+    style.stroke: "#bf2e2e"
+  }
+  user -> escrowA: "refundOnNonFill(orderA, 0): inputs back to the user" {
+    style.stroke: "#bf2e2e"
+  }
+}
+
+late: "Failures" {
+  user -> oracleB: "The user's first reveal on B is after fillDeadlineB: it reverts, the secret is public;\nthe solver is refunded on B and can still reveal on A" {
+    style.stroke-dash: 3
+    style.stroke: "#bf2e2e"
+  }
+  solver -> oracleA: "The solver's first reveal on A is after fillDeadlineA: it reverts;\nthe user is refunded on A and keeps what it took on B" {
+    style.stroke-dash: 3
+    style.stroke: "#bf2e2e"
+  }
+  escrowA.race: "A reveal recorded in time blocks refundOnNonFill.\nAfter expires, refund and finalise race: the first wins."
+}

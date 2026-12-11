@@ -1,0 +1,16 @@
+{
+  "name": "hashlock-htlc-vectors",
+  "private": true,
+  "type": "module",
+  "description": "Generates and verifies the vectors in this directory. Install with: npm ci --ignore-scripts",
+  "scripts": {
+    "make": "node make_vectors.mjs",
+    "check": "node make_vectors.mjs --check"
+  },
+  "dependencies": {
+    "@noble/curves": "2.5.0",
+    "@noble/hashes": "2.5.0",
+    "bcoin": "https://github.com/bcoin-org/bcoin/archive/acdeb84767f3ceb82b4a75931fe353229c3bc7b5.tar.gz",
+    "bitcore-lib": "10.10.7"
+  }
+}
