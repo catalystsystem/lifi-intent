@@ -78,9 +78,9 @@ struct Payment {
  * and difficulty bits it checks. The one constructor argument that is not real is `periodStartTime`, which is only
  * read at a retarget that no test here reaches.
  *
- * An output is claimed before it is paid. The claims of the fixture are made at CLAIM_TIME, while 858614 is the tip of
- * the light client, with a window of 2 blocks: a payment in 858615 or 858616 fills them, and the fill has the time of
- * the claim.
+ * The claims of the fixture are made at CLAIM_TIME, while 858614 is the tip of the light client, and the fill has the
+ * time of the claim. An output with a window has one of 2 blocks and is claimed before it is paid: a payment in
+ * 858615 or 858616 fills it. The unclosable output of the fixture has no window: a payment in any block fills it.
  */
 abstract contract BitcoinPayoutFixture is Test {
     bytes30 constant BITCOIN_AS_TOKEN = 0x000000000000000000000000BC0000000000000000000000000000000000;
@@ -272,29 +272,29 @@ abstract contract BitcoinPayoutFixture is Test {
         return abi.encodePacked(bytes1(0xbe), window, _id(bondRecipient), bondAmount, exclusiveFor, startTime);
     }
 
-    /// @dev The context of an output a user pays: only `exclusiveFor` can be named the solver of its claim, the claim
-    /// takes no bond and is never closed. 0xbf | window (1) | exclusiveFor (32).
+    /// @dev The context of the fixture, of an output a user pays: only `exclusiveFor` can be named the solver of its
+    /// claim, the claim takes no bond and is never closed, and the payment can be in any block.
+    /// 0xbf | exclusiveFor (32). The oracle credits the fill to `exclusiveFor` once the output is claimed in its name.
     function _context(
-        uint8 window,
         bytes32 exclusiveFor
     ) internal pure returns (bytes memory) {
-        return abi.encodePacked(bytes1(0xbf), window, exclusiveFor);
+        return abi.encodePacked(bytes1(0xbf), exclusiveFor);
     }
 
-    /// @dev An output that is exclusive to `exclusiveFor` for good as well, with a window of 2 blocks and no bond,
-    /// whose claim is closed if it is not proven: 0xbe with a start time of 0xffffffff.
+    /// @dev An output that is exclusive to `exclusiveFor` for good as well, with a window of `window` blocks and no
+    /// bond, whose claim is closed if it is not proven: 0xbe with a start time of 0xffffffff.
+    function _closableContext(
+        uint8 window,
+        address exclusiveFor
+    ) internal pure returns (bytes memory) {
+        return _context(window, address(0), 0, _id(exclusiveFor), NEVER);
+    }
+
+    /// @dev With the window of the fixture, of 2 blocks.
     function _closableContext(
         address exclusiveFor
     ) internal pure returns (bytes memory) {
-        return _context(WINDOW, address(0), 0, _id(exclusiveFor), NEVER);
-    }
-
-    /// @dev The context of the fixture: unclosable and exclusive to `exclusiveFor`, with a window of 2 blocks. The
-    /// oracle credits the fill to `exclusiveFor` once the output is claimed in its name.
-    function _context(
-        bytes32 exclusiveFor
-    ) internal pure returns (bytes memory) {
-        return _context(WINDOW, exclusiveFor);
+        return _closableContext(WINDOW, exclusiveFor);
     }
 
     function _context(
@@ -538,7 +538,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         StandardOrder memory order = _order();
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _orderId(order);
-        assertEq(output.context.length, 34);
+        assertEq(output.context.length, 33);
 
         _lock(order);
         assertEq(_locked(), AMOUNT);
@@ -616,9 +616,8 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         assertEq(_balance(user), AMOUNT);
     }
 
-    /// @dev A payment to a witness program in the last block of the window, and a payment whose transaction carries
-    /// an OP_RETURN output. The oracle reads the callback data of an output as the data that OP_RETURN has to hold.
-    /// The settler reads neither.
+    /// @dev A payment to a witness program, and a payment whose transaction carries an OP_RETURN output. The oracle
+    /// reads the callback data of an output as the data that OP_RETURN has to hold. The settler reads neither.
     function test_settle_other_real_payments() external {
         Payment[2] memory payments = [_paymentC(), _paymentB()];
         address[2] memory users = [user, otherUser];
@@ -682,7 +681,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
 
     // --- Unclosable outputs --- //
 
-    /// @dev The user paid in the window of the claim and nobody has proven the payment when the light client reaches
+    /// @dev The user paid after the claim and nobody has proven the payment when the light client reaches
     /// the height at which the claim of a closable output is closed, 858624, nor 16 blocks later. The claim of the
     /// unclosable output the user was shown is not closed: no non-fill is attested, whoever asks, and the payment is
     /// proven and the user paid when the proof comes.
@@ -690,7 +689,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         Payment memory payment = _paymentA();
         StandardOrder memory order = _order();
         MandateOutput memory output = order.outputs[0];
-        assertEq(output.context.length, 34);
+        assertEq(output.context.length, 33);
         assertEq(bytes1(output.context), bytes1(0xbf));
         bytes32 orderId = _lockAndClaim(order, user);
 
@@ -741,6 +740,68 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         _attestNotFilled(orderId, output, FILL_DEADLINE);
     }
 
+    /// @dev An unclosable output has no window and the height of its claim is not read. The user pays before anyone
+    /// has claimed the output, and the claim is made 2 blocks after the block of the payment, right before the proof:
+    /// the payment is proven and the user is paid. The fill has the time of that claim, which is before the fill
+    /// deadline of the order.
+    function test_unclosable_output_claimed_after_its_payment_pays_the_user() external {
+        Payment memory payment = _paymentA();
+        StandardOrder memory order = _order();
+        MandateOutput memory output = order.outputs[0];
+        bytes32 orderId = _orderId(order);
+        _lock(order);
+
+        _mineTo(payment.blockNum + 2);
+        vm.expectRevert(BitcoinOracle.NotClaimed.selector);
+        _prove(orderId, output, payment);
+
+        uint32 claimTime = uint32(vm.getBlockTimestamp());
+        assertGt(claimTime, payment.blockTime);
+        assertLt(claimTime, order.fillDeadline);
+        assertEq(prism.getLatestBlockHeight(), payment.blockNum + 2);
+        _claim(orderId, output, _id(user), order.fillDeadline);
+        _prove(orderId, output, payment);
+
+        assertTrue(_isAttested(orderId, output, _id(user), claimTime));
+        _finalise(order, _id(user), claimTime, _id(user));
+        assertEq(_balance(user), AMOUNT);
+        assertEq(_locked(), 0);
+    }
+
+    /// @dev The fill deadline bounds the claim also when the claim is left for after the payment. The user paid
+    /// before the fill deadline and nobody claimed the output until after it: the non-fill is attested, the claim
+    /// that comes then is proven with a time the settler refuses, and the solver keeps its input.
+    function test_unclosable_output_paid_in_time_and_claimed_after_the_fill_deadline_is_not_finalised() external {
+        Payment memory payment = _paymentA();
+        StandardOrder memory order = _order();
+        MandateOutput memory output = order.outputs[0];
+        bytes32 orderId = _orderId(order);
+        _lock(order);
+
+        _mine(payment);
+        assertLt(payment.blockTime, order.fillDeadline);
+
+        uint32 claimTime = order.fillDeadline + 1;
+        vm.warp(claimTime);
+        _attestNotFilled(orderId, output, order.fillDeadline);
+        assertTrue(_isNotFilledAttested(orderId, output, order.fillDeadline));
+
+        vm.expectRevert(BitcoinOracle.FillDeadline.selector);
+        _claim(orderId, output, _id(user), order.fillDeadline);
+        _claim(orderId, output, _id(user), type(uint32).max);
+        _prove(orderId, output, payment);
+        assertTrue(_isAttested(orderId, output, _id(user), claimTime));
+
+        vm.expectRevert(abi.encodeWithSelector(InputSettlerBase.FilledTooLate.selector, order.fillDeadline, claimTime));
+        _finalise(order, _id(user), claimTime, _id(user));
+        _assertNotFinalisable(order, user, order.fillDeadline);
+
+        // The user has paid on Bitcoin and the solver keeps its input.
+        _reclaim(order);
+        assertEq(_balance(_solver()), AMOUNT);
+        assertEq(_balance(user), 0);
+    }
+
     /// @dev Nobody can be named the solver of an unclosable output but the user it is exclusive to, at any time.
     function test_revert_claim_unclosable_output_for_another_account() external {
         StandardOrder memory order = _order();
@@ -770,8 +831,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         StandardOrder memory order = _order(output, 0);
         bytes32 orderId = _lockAndClaim(order, user);
 
-        // Bitcoin moves on without a payment for the order: no payment of the fixture proves it. Each is in the
-        // window of the claim.
+        // Bitcoin moves on without a payment for the order: no payment of the fixture proves it.
         _mineTo(WINDOW_END);
         Payment[3] memory payments = [_paymentA(), _paymentB(), _paymentC()];
         for (uint256 i; i < payments.length; ++i) {
@@ -886,14 +946,16 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
     }
 
     // --- 4. The window of the claim --- //
+    // The outputs of these orders are closable (0xbe): the unclosable output of the fixture has no window.
 
     /// @dev A payment in a block the light client already had at the claim can never be proven: the output was
-    /// claimed too late for it, and it cannot be claimed again. So is every payment made before its order existed.
+    /// claimed too late for it, and it cannot be claimed again. So is a payment made before its order existed, if
+    /// the light client had its block at the claim.
     function test_revert_prove_payment_in_block_at_claim_height() external {
         Payment memory payment = _paymentA();
         _mine(payment);
 
-        StandardOrder memory order = _order();
+        StandardOrder memory order = _order(_output(payment, _closableContext(user)), 0);
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _orderId(order);
         _lock(order);
@@ -931,7 +993,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         StandardOrder[2] memory orders;
 
         for (uint256 i; i < payments.length; ++i) {
-            orders[i] = _order(_output(payments[i], _context(users[i])), i);
+            orders[i] = _order(_output(payments[i], _closableContext(users[i])), i);
             _lockAndClaim(orders[i], users[i]);
         }
 
@@ -948,7 +1010,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
     /// window, can never be proven.
     function test_revert_prove_payment_one_block_past_the_window() external {
         Payment memory payment = _paymentC();
-        StandardOrder memory order = _order(_output(payment, _context(1, _id(user))), 0);
+        StandardOrder memory order = _order(_output(payment, _closableContext(1, user)), 0);
         MandateOutput memory output = order.outputs[0];
         bytes32 orderId = _lockAndClaim(order, user);
 
@@ -969,7 +1031,7 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
     /// @dev With a window of 1 block, the block after the claim is the first and the last of the window.
     function test_payment_in_the_only_block_of_the_window_settles() external {
         Payment memory payment = _paymentA();
-        StandardOrder memory order = _order(_output(payment, _context(1, _id(user))), 0);
+        StandardOrder memory order = _order(_output(payment, _closableContext(1, user)), 0);
         bytes32 orderId = _lockAndClaim(order, user);
 
         _mine(payment);
@@ -1002,9 +1064,8 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
     // --- 5. One payment, two orders --- //
 
     /// @dev Accepted risk. One address, one order: the oracle cannot tell which order a payment was meant for. 2
-    /// orders that name the same script and amount, and whose claims have windows that both hold the block of the
-    /// payment, are both proven by a single payment and both settle. The solver that reused its Bitcoin address
-    /// releases 2 inputs for 1 payment.
+    /// orders that name the same script and amount are both proven by a single payment and both settle. The solver
+    /// that reused its Bitcoin address releases 2 inputs for 1 payment.
     function test_accepted_risk_one_payment_settles_every_claimed_order_naming_its_script_and_amount() external {
         Payment memory payment = _paymentA();
         StandardOrder memory order = _order(_output(payment, _context(user)), 0);
@@ -1025,12 +1086,39 @@ abstract contract BitcoinPayoutScenarios is BitcoinPayoutFixture {
         assertEq(_locked(), 0);
     }
 
-    /// @dev The windows have to overlap on the block of the payment. A look-alike order whose output is claimed once
-    /// that block is the tip is not proven by the payment.
-    function test_one_payment_does_not_settle_a_look_alike_order_claimed_after_its_block() external {
+    /// @dev Accepted risk. The outputs are unclosable and have no window: a look-alike order made and claimed after
+    /// the first order was paid and finalised, 2 blocks after the block of the payment, is proven by that payment
+    /// too. An address that was paid the amount of an unclosable output once, at any time, proves every later order
+    /// that names them.
+    function test_accepted_risk_one_payment_settles_a_look_alike_unclosable_order_made_after_it() external {
         Payment memory payment = _paymentA();
         StandardOrder memory order = _order(_output(payment, _context(user)), 0);
+        _lockAndClaim(order, user);
+        _mine(payment);
+        _prove(_orderId(order), order.outputs[0], payment);
+        _finalise(order, _id(user), CLAIM_TIME, _id(user));
+        assertEq(_balance(user), AMOUNT);
+        assertEq(_locked(), 0);
+
+        _mineTo(payment.blockNum + 2);
         StandardOrder memory lookAlike = _order(_output(payment, _context(otherUser)), 1);
+        bytes32 lookAlikeId = _orderId(lookAlike);
+        _lock(lookAlike);
+        uint32 claimTime = uint32(vm.getBlockTimestamp());
+        _claim(lookAlikeId, lookAlike.outputs[0], _id(otherUser), lookAlike.fillDeadline);
+        _prove(lookAlikeId, lookAlike.outputs[0], payment);
+        _finalise(lookAlike, _id(otherUser), claimTime, _id(otherUser));
+
+        assertEq(_balance(otherUser), AMOUNT);
+        assertEq(_locked(), 0);
+    }
+
+    /// @dev For outputs with a window, here closable (0xbe), the windows have to overlap on the block of the payment.
+    /// A look-alike order whose output is claimed once that block is the tip is not proven by the payment.
+    function test_one_payment_does_not_settle_a_look_alike_order_claimed_after_its_block() external {
+        Payment memory payment = _paymentA();
+        StandardOrder memory order = _order(_output(payment, _closableContext(user)), 0);
+        StandardOrder memory lookAlike = _order(_output(payment, _closableContext(otherUser)), 1);
         bytes32 lookAlikeId = _orderId(lookAlike);
         _lockAndClaim(order, user);
         _lock(lookAlike);

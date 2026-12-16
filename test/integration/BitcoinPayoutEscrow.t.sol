@@ -138,7 +138,7 @@ contract BitcoinPayoutEscrowTest is InputSettlerEscrowTestBase, BitcoinPayoutSce
         assertEq(_locked(), 3 * AMOUNT);
         assertEq(token.balanceOf(solver), 0);
 
-        // The output is claimed once for each order, in windows that all hold the block of the payment.
+        // The output is claimed once for each order.
         vm.warp(CLAIM_TIME);
         for (uint256 i; i < orders.length; ++i) {
             _claim(_orderId(orders[i]), output, _id(user), orders[i].fillDeadline);
