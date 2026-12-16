@@ -1,0 +1,50 @@
+{
+ "name": "tx64_v2_block419606",
+ "kind": "real",
+ "why": "Confirmed 64-byte transaction (v2, k=3, OP_RETURN output). Inclusion proof is valid; the reader must reject it for its length; its halves must be refused as a node pair.",
+ "height": 419606,
+ "blockHash": "0x000000000000000000308f1efc24419f34a3bafcc2b53c32dd57e4502865fd84",
+ "blockHeader": "0x000000209fe21d2cfad0a8299cfbbdee6909ba66ff89a4dd684cfa000000000000000000374624141dca3c332824efc279d2a4ad9c5da298e78513d69de8b0919c9179ff7a847d57fd2605189efa6dd5",
+ "merkleRoot": "0xff79919c91b0e89dd61385e798a25d9cada4d279c2ef2428333cca1d14244637",
+ "blockTxCount": 2547,
+ "txId": "0x7f2efc6546011ad3227b2da678be0d30c7f4b08e2ce57b5edadd437f9e27a612",
+ "txIndex": 2,
+ "depth": 12,
+ "siblings": [
+  "0xc204165e3e0c37a01a776687d443280dd300572cdec98e2f37470b2e986f7eee",
+  "0x396ae8f10d309db783f4751ada9e8ccee33e2abb20d027191eba2d7155530700",
+  "0x29985863c876a317cba2acef4fc6ec1a95c98b8efc8ced4b6ecabaf6fe68680a",
+  "0xbe750b41c141f42c709dc269acd989c1dae906e20543babbd94f991ebf2fd25f",
+  "0xe19d882d7a7a97b6b8fe9e904563e891ad90e4680a2cfa7f0ff0d448d78df08c",
+  "0x1bca6fb3f3259a1e036a401a24ca19b4f5d36e626da218c1ff55c93f629ea7dd",
+  "0xc3d0781bf204eae8a9305cbf608297212876711bc6be777df2a12ca5c7e10031",
+  "0x335f420b4eea4a7c7b09abbbd096543e64266ec3858f9d1b4a6ad6e340b8fabb",
+  "0x992a6ac5ede187910aa21f285e45b7321d97f234c99ebb495318dcfa1281a04a",
+  "0x064af5e6427b996a8bd424bc8cae2b1c1578843f960cf259a97f2c94e4bb7cbe",
+  "0x4cee168df0b4ae0921ad527bb9a361124371e9e9cb78ce7571f1e9ab541aa59d",
+  "0xc7ed1c9560aea7a08a7a880ce8f178fa43f5f5ecc779c72d89f05ee98af066d2"
+ ],
+ "txMerkleProof": "0xc204165e3e0c37a01a776687d443280dd300572cdec98e2f37470b2e986f7eee396ae8f10d309db783f4751ada9e8ccee33e2abb20d027191eba2d715553070029985863c876a317cba2acef4fc6ec1a95c98b8efc8ced4b6ecabaf6fe68680abe750b41c141f42c709dc269acd989c1dae906e20543babbd94f991ebf2fd25fe19d882d7a7a97b6b8fe9e904563e891ad90e4680a2cfa7f0ff0d448d78df08c1bca6fb3f3259a1e036a401a24ca19b4f5d36e626da218c1ff55c93f629ea7ddc3d0781bf204eae8a9305cbf608297212876711bc6be777df2a12ca5c7e10031335f420b4eea4a7c7b09abbbd096543e64266ec3858f9d1b4a6ad6e340b8fabb992a6ac5ede187910aa21f285e45b7321d97f234c99ebb495318dcfa1281a04a064af5e6427b996a8bd424bc8cae2b1c1578843f960cf259a97f2c94e4bb7cbe4cee168df0b4ae0921ad527bb9a361124371e9e9cb78ce7571f1e9ab541aa59dc7ed1c9560aea7a08a7a880ce8f178fa43f5f5ecc779c72d89f05ee98af066d2",
+ "rawTx": "0x02000000011a7a4cf262fb7e53e2e6e0b2ef8b763f6ee97d8681ca968d1938418d56e6c38700000000035101b201000000010000000000000000016a00000000",
+ "rawTxLength": 64,
+ "segwit": false,
+ "version": 2,
+ "locktime": 0,
+ "nInputs": 1,
+ "nOutputs": 1,
+ "outputIndexes": [
+  0
+ ],
+ "outputs": [
+  {
+   "index": 0,
+   "value": 0,
+   "script": "0x6a",
+   "type": "opreturn"
+  }
+ ],
+ "tagged": [],
+ "lastPayment": [],
+ "expect": "reject_format",
+ "rejectReason": "length64"
+}

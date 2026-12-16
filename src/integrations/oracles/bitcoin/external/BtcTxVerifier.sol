@@ -40,10 +40,10 @@ contract BtcTxVerifier is IBtcTxVerifier {
 
         bytes32 blockHash = prism.getBlockHash(blockNum);
 
-        bytes memory txOutScript;
+        bytes calldata txOutScript;
         (sats, txOutScript) = BtcProof.validateTx(blockHash, inclusionProof, txOutIx);
 
-        if (!BtcProof.compareScriptsCM(outputScript, txOutScript)) revert ScriptMismatch(outputScript, txOutScript);
+        if (!BtcProof.compareScriptsCC(outputScript, txOutScript)) revert ScriptMismatch(outputScript, txOutScript);
     }
 
     function verifyPayment(

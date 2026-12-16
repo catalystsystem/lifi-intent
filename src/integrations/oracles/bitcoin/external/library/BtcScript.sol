@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity >=0.8.0;
 
+import { Endian } from "../Endian.sol";
 import "./BitcoinOpcodes.sol";
+
+// Vendored from https://github.com/catalystsystem/bitcoinprism-evm: src/library/BtcScript.sol at
+// 58164e1d6a7581f3162815f9f573bcb31d1d063f, formatted with this repository's forge fmt. Change it there first, then
+// vendor the new revision.
 
 enum AddressType {
     UNKNOWN,
@@ -198,6 +203,8 @@ library BtcScript {
     /**
      * @notice Creates the expected OP_RETURN script to embed data onto the Bitcoin blockchain.
      * @dev Maximum script length is type(uint32).max. Empty script returns [OP_RETURN, OP_0].
+     * The data is pushed with the shortest push that carries a length: no single-opcode form such as OP_1 is used
+     * for data of 1 byte. The length after OP_PUSHDATA2 and OP_PUSHDATA4 is little-endian, as Bitcoin reads it.
      */
     function embedOpReturn(
         bytes calldata returnScript
@@ -214,13 +221,13 @@ library BtcScript {
         if (scriptLength <= type(uint8).max) {
             return bytes.concat(OP_RETURN, OP_PUSHDATA1, bytes1(uint8(scriptLength)), returnScript);
         }
-        // The next 0x4d allows us to specify with 2 bytes
+        // The next 0x4d allows us to specify with 2 bytes, lowest byte first.
         if (scriptLength <= type(uint16).max) {
-            return bytes.concat(OP_RETURN, OP_PUSHDATA2, bytes2(uint16(scriptLength)), returnScript);
+            return bytes.concat(OP_RETURN, OP_PUSHDATA2, bytes2(Endian.reverse16(uint16(scriptLength))), returnScript);
         }
-        // The next 0x4e allows us to specify with 4 bytes
+        // The next 0x4e allows us to specify with 4 bytes, lowest byte first.
         if (scriptLength <= type(uint32).max) {
-            return bytes.concat(OP_RETURN, OP_PUSHDATA4, bytes4(uint32(scriptLength)), returnScript);
+            return bytes.concat(OP_RETURN, OP_PUSHDATA4, bytes4(Endian.reverse32(uint32(scriptLength))), returnScript);
         }
 
         // We can't add all script data.

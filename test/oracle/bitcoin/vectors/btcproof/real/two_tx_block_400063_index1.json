@@ -1,0 +1,40 @@
+{
+ "name": "two_tx_block_400063_index1",
+ "kind": "real",
+ "why": "Block with two transactions; index 1 with a single sibling (the coinbase).",
+ "height": 400063,
+ "blockHash": "0x00000000000000000024fe6c56f65e8df9b89a6611d2a2c20276e5587f89ec4d",
+ "blockHeader": "0x04000000ae6871ba4d21be4c857aec4d4b815a7d30a274566caa3c05000000000000000003c22f9780231c739c3b72a53f87550506b37cd8049a0434fdc443918c114f31febccf569fb906186afa2a6b",
+ "merkleRoot": "0x314f118c9143c4fd34049a04d87cb3060555873fa5723b9c731c2380972fc203",
+ "blockTxCount": 2,
+ "txId": "0x5e0bd3c8df4a4408a3edd76661844a4eeaf46a444247c18a74b8676668526410",
+ "txIndex": 1,
+ "depth": 1,
+ "siblings": [
+  "0x46612e8e6b529a84a31bac5badc81e2b2a39dfee8d060bcaf3c701757e89be25"
+ ],
+ "txMerkleProof": "0x46612e8e6b529a84a31bac5badc81e2b2a39dfee8d060bcaf3c701757e89be25",
+ "rawTx": "0x0100000001653303b89c2ddb0ca31b88915fbdb897840430a33943fea5eaa73a1767627f35000000006b483045022100b899ac6e818f01693b4a2bd0e780ae4e673e01d6e62cc044579933eeb3b3092a02202aaa1a61e87f519f7679d1e5fa92cb5b8d34a1c5dfa330ce2f4455e724581701012102163e80de410646145142636833d8a92de4bb5c99e49bd52be5346fb1030628d4ffffffff02b0590901000000001976a9145ca26d65ee83f441ef98b624763a305d50eb36cf88aca0860100000000001976a914838eb1034b719f9c47ab853aee63d505e4176a8388ac00000000",
+ "rawTxLength": 226,
+ "segwit": false,
+ "version": 1,
+ "locktime": 0,
+ "nInputs": 1,
+ "nOutputs": 2,
+ "outputIndexes": [
+  0
+ ],
+ "outputs": [
+  {
+   "index": 0,
+   "value": 17390000,
+   "script": "0x76a9145ca26d65ee83f441ef98b624763a305d50eb36cf88ac",
+   "type": "p2pkh",
+   "hasNext": true,
+   "nextScript": "0x76a914838eb1034b719f9c47ab853aee63d505e4176a8388ac"
+  }
+ ],
+ "tagged": [],
+ "lastPayment": [],
+ "expect": "accept"
+}
