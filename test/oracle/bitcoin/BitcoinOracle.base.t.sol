@@ -113,16 +113,16 @@ abstract contract BitcoinOracleBaseTest is Test {
         return abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), BOND, exclusiveFor, startTime);
     }
 
+    /// @notice An unclosable output has no window and no bond: 0xBF | exclusiveFor (32).
     function _unclosable(
-        uint8 window,
         bytes32 exclusiveFor
     ) internal pure returns (bytes memory) {
-        return abi.encodePacked(bytes1(0xBF), window, exclusiveFor);
+        return abi.encodePacked(bytes1(0xBF), exclusiveFor);
     }
 
     /// @notice An unclosable output for `solver`, the solver the helpers claim for.
     function _unclosable() internal view returns (bytes memory) {
-        return _unclosable(WINDOW, solver);
+        return _unclosable(solver);
     }
 
     /// @notice The output paid by TX_ID of block 858615. The test contract is its oracle, so that it can ask the
@@ -267,15 +267,16 @@ abstract contract BitcoinOracleBaseTest is Test {
             abi.encodePacked(bytes1(0xB0), WINDOW, _id(user), bytes11(uint88(BOND))),
             abi.encodePacked(exclusive, bytes1(0)),
             abi.encodePacked(bytes1(0xBE), WINDOW, _id(user), BOND, solver, bytes3(0)),
-            abi.encodePacked(_unclosable(), bytes1(0)),
-            abi.encodePacked(bytes1(0xBF), WINDOW, bytes31(solver))
+            // With a window, as an output of another type has one.
+            abi.encodePacked(bytes1(0xBF), WINDOW, solver),
+            abi.encodePacked(bytes1(0xBF), bytes31(solver))
         ];
         assertEq(contexts[0].length, 47);
         assertEq(contexts[1].length, 45);
         assertEq(contexts[2].length, 83);
         assertEq(contexts[3].length, 81);
-        assertEq(contexts[4].length, 35);
-        assertEq(contexts[5].length, 33);
+        assertEq(contexts[4].length, 34);
+        assertEq(contexts[5].length, 32);
 
         for (uint256 i; i < contexts.length; ++i) {
             MandateOutput memory output = _output(contexts[i]);
@@ -342,14 +343,8 @@ abstract contract BitcoinOracleBaseTest is Test {
         _claim(output);
     }
 
-    function test_revert_context_unclosable_window_zero() external {
-        MandateOutput memory output = _output(_unclosable(0, solver));
-        vm.expectRevert(BitcoinOracle.ZeroValue.selector);
-        _claim(output);
-    }
-
     function test_revert_context_unclosable_for_nobody() external {
-        MandateOutput memory output = _output(_unclosable(WINDOW, bytes32(0)));
+        MandateOutput memory output = _output(_unclosable(bytes32(0)));
         vm.expectRevert(BitcoinOracle.ZeroValue.selector);
         _claim(output);
     }
@@ -828,7 +823,7 @@ abstract contract BitcoinOracleBaseTest is Test {
     ) external {
         vm.assume(caller != address(oracle));
         MandateOutput memory output = _output(_unclosable());
-        assertEq(output.context.length, 34);
+        assertEq(output.context.length, 33);
         uint256 callerBalance = token.balanceOf(caller);
 
         // The token is not called: any call to it reverts during the claim.
@@ -860,9 +855,9 @@ abstract contract BitcoinOracleBaseTest is Test {
         oracle.claim(other, orderId, output, type(uint32).max);
     }
 
-    /// @notice A payment in the window is proven for the named solver with the time of the claim, also long after the
-    /// height at which the claim of another output could have been closed. Nothing is sent.
-    function test_verify_unclosable_long_after_the_window() external {
+    /// @notice A payment is proven for the named solver with the time of the claim, also long after the height at
+    /// which the claim of an output with a window of WINDOW blocks could have been closed. Nothing is sent.
+    function test_verify_unclosable_long_after_the_claim() external {
         MandateOutput memory output = _output(_unclosable());
         _claim(output);
         _mine(WINDOW_END, WINDOW_END + 500);
@@ -880,19 +875,78 @@ abstract contract BitcoinOracleBaseTest is Test {
         assertEq(token.balanceOf(address(oracle)), 0);
     }
 
-    /// @notice The window bounds the payment of an unclosable output as it does for any other.
-    function test_revert_verify_unclosable_outside_the_window() external {
+    /// @notice An unclosable output has no window and the height of its claim is not read: a payment in any block is
+    /// proven, with the time of the claim. A block below the height of the claim, the block at it, the block after
+    /// it and blocks far above it.
+    function test_verify_unclosable_payment_in_any_block() external {
         MandateOutput memory output = _output(_unclosable());
-        _claim(output);
+        uint256[6] memory heights = [
+            CLAIM_HEIGHT - 1000, CLAIM_HEIGHT - 1, CLAIM_HEIGHT, CLAIM_HEIGHT + 1, CLAIM_HEIGHT + 256, WINDOW_END + 1000
+        ];
 
-        _mine(WINDOW_END + 1, WINDOW_END + 1);
-        vm.expectRevert(
-            abi.encodeWithSelector(BitcoinOracle.OutsideWindow.selector, CLAIM_HEIGHT, WINDOW, WINDOW_END + 1)
-        );
-        _verify(output, WINDOW_END + 1);
+        for (uint256 i; i < heights.length; ++i) {
+            uint256 snapshot = vm.snapshotState();
+            // The light client is at the height of the claim, or at the block of the payment if that is above it.
+            _claim(output);
+            _mine(heights[i], heights[i] > CLAIM_HEIGHT ? heights[i] : CLAIM_HEIGHT);
+            _verify(output, heights[i]);
+
+            assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Filled));
+            assertTrue(_fillAttested(output, solver, CLAIM_TIME));
+            vm.revertToState(snapshot);
+        }
     }
 
-    /// @notice The claim of an unclosable output is not closed, however far the light client is past the window: no
+    /// @notice The claim of an unclosable output can be made after its payment has its confirmations, right before
+    /// the proof. The fill has the time of that claim.
+    function test_verify_unclosable_claimed_after_the_payment() external {
+        MandateOutput memory output = _output(_unclosable(), 3);
+        // The payment is 10 blocks below the head of the light client when the output is claimed.
+        _mine(CLAIM_HEIGHT - 10, CLAIM_HEIGHT);
+
+        vm.expectRevert(BitcoinOracle.NotClaimed.selector);
+        _verify(output, CLAIM_HEIGHT - 10);
+
+        vm.warp(FILL_DEADLINE);
+        _claim(output);
+        _verify(output, CLAIM_HEIGHT - 10);
+
+        assertEq(uint8(_status(output)), uint8(BitcoinOracle.Status.Filled));
+        assertTrue(_fillAttested(output, solver, FILL_DEADLINE));
+        assertFalse(_fillAttested(output, solver, CLAIM_TIME));
+    }
+
+    /// @notice The outputs that have a window keep it: the same payments are not proven for an output that is
+    /// exclusive for good and closable.
+    function test_revert_verify_exclusive_outside_the_window_where_unclosable_is_proven() external {
+        MandateOutput memory output = _output(_exclusive(solver, type(uint32).max));
+        _claim(output);
+
+        uint256[3] memory heights = [CLAIM_HEIGHT - 1, CLAIM_HEIGHT, WINDOW_END + 1];
+        for (uint256 i; i < heights.length; ++i) {
+            _mine(heights[i], WINDOW_END + 1);
+            vm.expectRevert(
+                abi.encodeWithSelector(BitcoinOracle.OutsideWindow.selector, CLAIM_HEIGHT, WINDOW, heights[i])
+            );
+            _verify(output, heights[i]);
+        }
+    }
+
+    /// @notice The confirmations an unclosable output asks for are still checked.
+    function test_revert_verify_unclosable_too_few_confirmations() external {
+        MandateOutput memory output = _output(_unclosable(), 3);
+        _claim(output);
+
+        _mine(CLAIM_HEIGHT - 1, CLAIM_HEIGHT);
+        vm.expectRevert(abi.encodeWithSelector(TooFewConfirmations.selector, 2, 3));
+        _verify(output, CLAIM_HEIGHT - 1);
+
+        _mine(CLAIM_HEIGHT - 1, CLAIM_HEIGHT + 1);
+        _verify(output, CLAIM_HEIGHT - 1);
+        assertTrue(_fillAttested(output, solver, CLAIM_TIME));
+    }
+
+    /// @notice The claim of an unclosable output is not closed, however far the light client is past the claim: no
     /// non-fill is attested and the payment can still be proven.
     function test_revert_attest_not_filled_unclosable_claimed() external {
         MandateOutput memory output = _output(_unclosable());

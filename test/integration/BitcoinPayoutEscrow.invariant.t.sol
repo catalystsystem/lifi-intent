@@ -273,9 +273,9 @@ contract BitcoinPayoutEscrowHandler is CommonBase {
         vm.warp(time);
         uint256 index = orderSeed % numOrders();
         bytes memory context = getOrder(index).outputs[0].context;
-        if (context.length != 82 && context.length != 34) return;
-        // 0xbe: bytes[46:78]. 0xbf: bytes[2:34].
-        uint256 offset = context.length == 82 ? 0x4e : 0x22;
+        if (context.length != 82 && context.length != 33) return;
+        // 0xbe: bytes[46:78]. 0xbf: bytes[1:33].
+        uint256 offset = context.length == 82 ? 0x4e : 0x21;
         bytes32 solverId;
         assembly ("memory-safe") {
             solverId := mload(add(context, offset))
@@ -368,11 +368,10 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
             // Payment A is in 858615 and payment C in 858616.
             Payment memory payment = i % 2 == 0 ? _paymentA() : _paymentC();
             uint8 window = uint8(1 + i % 3);
-            // Orders 0, 1 and 5 have the unclosable output of an order a user pays. Orders 2, 3 and 7 are exclusive for
-            // good as well and their claims can be closed.
-            bytes memory context = i % 4 < 2
-                ? _context(window, _exclusiveFor(i))
-                : _context(window, address(0), 0, _exclusiveFor(i), NEVER);
+            // Orders 0, 1 and 5 have the unclosable output of an order a user pays, which has no window. Orders 2, 3
+            // and 7 are exclusive for good as well and their claims can be closed.
+            bytes memory context =
+                i % 4 < 2 ? _context(_exclusiveFor(i)) : _context(window, address(0), 0, _exclusiveFor(i), NEVER);
             if (i == START_TIME_ORDER) context = _context(window, address(0), 0, _exclusiveFor(i), START_TIME);
             if (i == OPEN_OUTPUT_ORDER) context = abi.encodePacked(bytes1(0xb0), window, bytes32(0), uint96(0));
             uint32 fillDeadline = i == EARLY_DEADLINE_ORDER ? OPEN_TIME + 15 minutes : ORDER_FILL_DEADLINE;
@@ -529,10 +528,10 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
     /// known to be checked on each of them: finalised on a proven fill, refunded on the non-fill of an output that
     /// was never claimed, refunded on the non-fill of a claim that was closed, and refunded after expiry.
     function test_handler_reaches_every_way_an_order_ends() external {
-        // Order 0: unclosable, payment A in 858615, a window of 1 block, 1 confirmation. Claimed for alice and proven.
+        // Order 0: unclosable, payment A in 858615, 1 confirmation. Claimed for alice and proven.
         // Order 2: closable, payment A in 858615, a window of 3 blocks, 1 confirmation. Claimed for carol and never
         // proven. Order 1: never claimed. Order 3: neither claimed nor attested.
-        // Order 5: unclosable, payment C in 858616, a window of 3 blocks, 2 confirmations. Claimed and proven late.
+        // Order 5: unclosable, payment C in 858616, 2 confirmations. Claimed and proven late.
         for (uint256 i; i < 4; ++i) {
             handler.open(i);
             _assertStatus(i, InputSettlerEscrow.OrderStatus.Deposited);
@@ -586,8 +585,8 @@ contract BitcoinPayoutEscrowInvariantTest is BitcoinPayoutFixture {
         _assertStatus(2, InputSettlerEscrow.OrderStatus.Refunded);
         invariant_escrow_holds_the_inputs_of_open_orders_and_pays_only_the_credited_user();
 
-        // The claim on order 5 has the same window and is not closed at that height, nor later: its output is
-        // unclosable. The order is not refunded, and is finalised once its payment is proven.
+        // The claim on order 5 was made at the same height and is not closed at that height, nor later: its output
+        // is unclosable. The order is not refunded, and is finalised once its payment is proven.
         _handlerMinesTo(858626);
         handler.refundOnNonFill(5, 0, true);
         assertEq(handler.succeeded("attestNotFilled"), 2);
